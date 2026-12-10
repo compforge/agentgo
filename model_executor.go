@@ -54,7 +54,11 @@ func (e *ModelExecutor) emit(ctx context.Context, event Event) {
 // +spec=`Model calls always consume a stream; executor policy is explicit and failed responses remain diagnostic evidence`
 // +link=component://docs/session.md
 func (e *ModelExecutor) Call(ctx context.Context, model ChatModel, execution ModelExecution) (ModelResult, error) {
-	return e.execute(ctx, execution, func(ctx context.Context, call ModelExecution, emit func(Event)) (ModelResult, error) {
+	return e.call(ctx, model, execution, nil)
+}
+
+func (e *ModelExecutor) call(ctx context.Context, model ChatModel, execution ModelExecution, admit func(LLMRequest) error) (ModelResult, error) {
+	return e.execute(ctx, execution, admit, func(ctx context.Context, call ModelExecution, emit func(Event)) (ModelResult, error) {
 		return consumeModelStream(ctx, model, call, func(event StreamEvent) {
 			emit(Event{Type: EventModelStream, Execution: executionRef(call.Execution), ModelStream: &event})
 		})
@@ -63,7 +67,7 @@ func (e *ModelExecutor) Call(ctx context.Context, model ChatModel, execution Mod
 
 // +spec=`Request.Config is the sole call input; model_request freezes it after middleware with credentials redacted; short-circuits have no executor request`
 // +link=component://docs/session.md
-func (e *ModelExecutor) execute(ctx context.Context, execution ModelExecution, next func(context.Context, ModelExecution, func(Event)) (ModelResult, error)) (result ModelResult, err error) {
+func (e *ModelExecutor) execute(ctx context.Context, execution ModelExecution, admit func(LLMRequest) error, next func(context.Context, ModelExecution, func(Event)) (ModelResult, error)) (result ModelResult, err error) {
 	if parent, ok := ExecutionFromContext(ctx); ok && execution.ParentID == "" && parent.ID != execution.ID {
 		execution.ParentID = parent.ID
 	}
@@ -104,6 +108,11 @@ func (e *ModelExecutor) execute(ctx context.Context, execution ModelExecution, n
 		e.emit(ctx, Event{Type: EventModelExecEnd, Execution: executionRef(execution.Execution), Message: result.Message, ModelCall: dispatched, Err: err})
 	}()
 	execute := func(ctx context.Context, call ModelExecution) (ModelResult, error) {
+		if admit != nil {
+			if err := admit(call.Request); err != nil {
+				return ModelResult{}, err
+			}
+		}
 		dispatched = modelCallSettings(call.Request.Config)
 		request := snapshotModelRequest(call.Request)
 		emit(Event{Type: EventModelRequest, Execution: executionRef(call.Execution), ModelRequest: &request})

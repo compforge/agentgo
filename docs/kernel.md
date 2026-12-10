@@ -281,6 +281,13 @@ Sync 记录已接受的基线；预算投影不发布可见性事件，异步事
 提交型恢复更新基线，非提交型恢复只提供重试视图；同一逻辑调用保持 Execution ID，Attempt 递增。
 摘要内部模型调用经过显式 ModelExecutor.Call 和模型 Middleware，使用同一材料准备态，不递归进入会话准备流程。
 
+### 软阈值与硬输入限制
+
+- `MaxInputTokens` 为对话请求设置估算输入上限。调用方先为输出和模型的安全余量留空间。由 Router 选择模型时使用所有可选路由均支持的上限。Loop 在模型 Middleware 之后校验每次实际发送，超限请求不发布 `model_request`。本地拒绝通过 `ContextBudgetError` 传递，可用 `errors.Is(err, ErrContextBudgetExceeded)` 识别。
+- 可选 `BackgroundCompaction` 在达到 `CompactAt` 时准备一个 checkpoint。宿主持有 Session 的 context，可在连续的 Loop Run 之间复用该句柄。后台只读已接受的历史和材料。Compactor、Project 和辅助模型执行策略需要支持与主请求并发。
+- Loop 在请求边界校验并提交已就绪的候选。已追加的消息保留。原始基线或已有材料变更时丢弃候选。硬线拒绝后优先使用已就绪候选，必要时取消在途候选并尝试一次同步恢复。恢复后的实际请求也执行同样的校验。
+- `context_prepare_start` 和 `context_prepare_end` 用 `background_compact` 标识后台候选的启动和消费，可能出现在连续的两次 Run 中。候选消费时报告失败或已失效的原因。`context_compacted` 表示实际提交。
+
 ### Turn 配置与流式事件
 
 Stateful Agent 在 `BeforeTurn` 返回后统一读取 model、tools、system prompt/blocks、thinking 和

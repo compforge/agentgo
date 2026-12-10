@@ -1,6 +1,25 @@
 package agentgo
 
-import "context"
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// ErrContextBudgetExceeded indicates a locally rejected model request.
+var ErrContextBudgetExceeded = errors.New("model request exceeds input token budget")
+
+// ContextBudgetError records the estimate that exceeded the configured limit.
+type ContextBudgetError struct {
+	InputTokens    int
+	MaxInputTokens int
+}
+
+func (e *ContextBudgetError) Error() string {
+	return fmt.Sprintf("%s: estimated input %d tokens, limit %d", ErrContextBudgetExceeded, e.InputTokens, e.MaxInputTokens)
+}
+
+func (e *ContextBudgetError) Unwrap() error { return ErrContextBudgetExceeded }
 
 // CompactReason identifies why context compaction was requested.
 type CompactReason string
@@ -9,6 +28,7 @@ const (
 	CompactReasonManual    CompactReason = "manual"
 	CompactReasonOverflow  CompactReason = "overflow"
 	CompactReasonThreshold CompactReason = "threshold"
+	CompactReasonBudget    CompactReason = "input_budget"
 )
 
 // CompactionInfo describes a context rewrite. Committed becomes true only

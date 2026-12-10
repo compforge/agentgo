@@ -94,6 +94,8 @@ go run ./examples/artifacts
 
 通过 `agentgo.WithCompactor(compactAt, context.NewSummaryCompactor(cfg))` 设置输入 token 阈值。预算包括 system、工具 schema 和投影后的消息。低于阈值时直接发送已准备的请求。触发压缩时只替换选中的历史区间，保留近期完整工具组。
 
+`WithMaxInputTokens` 在模型 Middleware 之后限制对话输入。`WithBackgroundCompaction(softAt, agentgo.NewBackgroundCompaction(sessionCtx, policy))` 启用后台 checkpoint。通过 `WithCompactor` 配置同步恢复策略。Session 结束时取消其 context。详见[软阈值与硬输入限制](docs/kernel.md#软阈值与硬输入限制)。
+
 使用 `agentgo/context` 的压缩策略时，将 `context.CodecOptions()` 加入 codec 配置，以保留压缩表示、Raw 和 usage 失效状态。Compact 和 Project 均可访问 messages 与 artifacts：前者维护长期基线，后者在每次模型请求前构造视图，与预算无关。
 
 ```go

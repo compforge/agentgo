@@ -76,9 +76,10 @@ const (
 type ContextOperation string
 
 const (
-	ContextCompact         ContextOperation = "compact"
-	ContextProject         ContextOperation = "project" // wire value retained for recorded sessions
-	ContextRecoverOverflow ContextOperation = "recover_overflow"
+	ContextCompact           ContextOperation = "compact"
+	ContextProject           ContextOperation = "project" // wire value retained for recorded sessions
+	ContextRecoverOverflow   ContextOperation = "recover_overflow"
+	ContextBackgroundCompact ContextOperation = "background_compact"
 )
 
 // ToolExecUpdateKind distinguishes update payload semantics for tool_exec_update events.

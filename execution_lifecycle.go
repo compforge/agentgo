@@ -33,7 +33,7 @@ func projectContextView(ctx context.Context, project ProjectFunc, execution Exec
 	return project(ContextWithExecution(ctx, execution), input)
 }
 
-func recoverContext(ctx context.Context, config LoopConfig, execution Execution, input CompactInput, cause error, sink eventSink) (recovery ContextRecoveryResult, err error) {
+func recoverContext(ctx context.Context, config LoopConfig, execution Execution, input CompactInput, reason CompactReason, cause error, sink eventSink) (recovery ContextRecoveryResult, err error) {
 	sink.emit(Event{Type: EventContextPrepareStart, Execution: executionRef(execution), ContextOperation: ContextRecoverOverflow})
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -42,7 +42,7 @@ func recoverContext(ctx context.Context, config LoopConfig, execution Execution,
 		sink.emit(Event{Type: EventContextPrepareEnd, Execution: executionRef(execution), ContextOperation: ContextRecoverOverflow, Err: err})
 	}()
 	if config.Compactor != nil {
-		result, err := prepareReplacement(ctx, config.Compactor, input, CompactReasonOverflow)
+		result, err := prepareReplacement(ctx, config.Compactor, input, reason)
 		if err != nil {
 			return ContextRecoveryResult{}, err
 		}
@@ -78,9 +78,13 @@ func prepareReplacement(ctx context.Context, policy Compactor, input CompactInpu
 	if err != nil {
 		return ContextCommitResult{}, err
 	}
+	return replacementResult(input.Messages, view, r, reason), nil
+}
+
+func replacementResult(messages, view []AgentMessage, r *HistoryReplacement, reason CompactReason) ContextCommitResult {
 	result := ContextCommitResult{Messages: view, Changed: r != nil}
 	if r != nil {
-		result.Compaction = &CompactionInfo{Summarized: r.Summarized, Reason: reason, MessagesBefore: len(input.Messages), MessagesAfter: len(view), TokensBefore: EstimateMessages(input.Messages), TokensAfter: EstimateMessages(view)}
+		result.Compaction = &CompactionInfo{Summarized: r.Summarized, Reason: reason, MessagesBefore: len(messages), MessagesAfter: len(view), TokensBefore: EstimateMessages(messages), TokensAfter: EstimateMessages(view)}
 	}
-	return result, nil
+	return result
 }

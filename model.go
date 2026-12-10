@@ -77,9 +77,14 @@ type LoopConfig struct {
 	ContextManager ContextManager
 	// Project optionally derives a request-local view before budgeting and lowering.
 	Project ProjectFunc
-	// CompactAt triggers Compactor when the assembled input reaches this token estimate.
-	// Zero disables threshold compaction. Provider overflow may still trigger recovery.
+	// CompactAt triggers compaction at this estimated input size. When BackgroundCompaction
+	// is configured, this is its soft threshold. Zero disables threshold compaction.
 	CompactAt int
+	// MaxInputTokens is the estimated input limit after reserving output capacity.
+	// Set it for the configured model or conservatively across possible routes. Zero disables it.
+	MaxInputTokens int
+	// BackgroundCompaction optionally prepares checkpoints across turns of one session.
+	BackgroundCompaction *BackgroundCompaction
 	// Compactor selects a history interval. When present it owns rewrites and recovery.
 	Compactor Compactor
 

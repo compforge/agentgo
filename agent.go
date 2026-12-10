@@ -24,6 +24,9 @@ type Agent struct {
 	project              ProjectFunc
 	compactAt            int
 	compactor            Compactor
+	maxInputTokens       int
+	backgroundCompactAt  int
+	backgroundCompaction *BackgroundCompaction
 	contextWindow        int
 	contextEstimateFn    ContextEstimateFn
 	toolResultFactory    func(ToolCall, ToolResult) AgentMessage
@@ -792,6 +795,7 @@ func (a *Agent) Reset() {
 	defer a.runMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.backgroundCompaction.cancelPending()
 	a.artifacts = newArtifactManager()
 	a.messages = nil
 	a.skipNextInitialSteeringPoll = false
