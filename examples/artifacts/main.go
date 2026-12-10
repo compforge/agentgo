@@ -8,7 +8,6 @@ import (
 	"log"
 
 	"github.com/compforge/agentgo"
-	agentcontext "github.com/compforge/agentgo/context"
 )
 
 // These types and the association between them belong to the application.
@@ -63,35 +62,33 @@ func registerInitial(_ context.Context, run agentgo.BeforeRunContext) error {
 	return nil
 }
 
-func fileTransformer() agentcontext.Transformer {
-	return agentcontext.TransformFunc(func(_ context.Context, input agentgo.TransformContext) ([]agentgo.AgentMessage, error) {
-		messages := input.Messages
-		// Coverage belongs to this request. Compaction may remove the earlier
-		// occurrence, so never use a permanent "already shown" flag on Artifact.
-		seen := make(map[string]bool)
-		view := append([]agentgo.AgentMessage(nil), messages...)
-		for i, message := range messages {
-			source, ok := message.Raw().(fileMessage)
-			if !ok {
-				continue
-			}
-			artifact, exists := input.Artifacts.GetArtifact(source.File.ID())
-			if !exists {
-				continue
-			}
-			file, ok := artifact.(fileArtifact)
-			if !ok {
-				continue
-			}
-			text := "File reference: " + file.Path
-			if !seen[file.ID()] {
-				text = "File: " + file.Path + "\n" + file.Content
-				seen[file.ID()] = true
-			}
-			view[i] = fileView{AgentMessage: message.Raw(), text: text}
+func projectFiles(_ context.Context, input agentgo.ProjectInput) ([]agentgo.AgentMessage, error) {
+	messages := input.Messages
+	// Coverage belongs to this request. Compaction may remove the earlier
+	// occurrence, so never use a permanent "already shown" flag on Artifact.
+	seen := make(map[string]bool)
+	view := append([]agentgo.AgentMessage(nil), messages...)
+	for i, message := range messages {
+		source, ok := message.Raw().(fileMessage)
+		if !ok {
+			continue
 		}
-		return view, nil
-	})
+		artifact, exists := input.Artifacts.GetArtifact(source.File.ID())
+		if !exists {
+			continue
+		}
+		file, ok := artifact.(fileArtifact)
+		if !ok {
+			continue
+		}
+		text := "File reference: " + file.Path
+		if !seen[file.ID()] {
+			text = "File: " + file.Path + "\n" + file.Content
+			seen[file.ID()] = true
+		}
+		view[i] = fileView{AgentMessage: message.Raw(), text: text}
+	}
+	return view, nil
 }
 
 func artifactOptions() []agentgo.AgentOption {
@@ -129,10 +126,7 @@ func artifactOptions() []agentgo.AgentOption {
 				File:    file,
 			}
 		}),
-		agentgo.WithContextManager(agentcontext.NewEngine(agentcontext.EngineConfig{
-			ContextWindow: 32000,
-			Transformers:  []agentcontext.Transformer{fileTransformer()},
-		})),
+		agentgo.WithProject(projectFiles),
 	}
 }
 

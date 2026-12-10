@@ -34,39 +34,49 @@ func NewLightTrimCompactor(cfg LightTrimConfig) *LightTrimCompactor {
 	return &LightTrimCompactor{cfg: cfg}
 }
 
-func (s *LightTrimCompactor) Compact(_ context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
+func (s *LightTrimCompactor) Compact(_ context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
 	messages := input.Messages
-	if len(messages) == 0 || expect >= 1 {
-		return messages, nil
+	if len(messages) == 0 {
+		return nil, nil
 	}
 
 	lastEligible := len(messages) - s.cfg.KeepRecent
 	if lastEligible <= 0 {
-		return messages, nil
+		return nil, nil
 	}
 
 	out := copyMessages(messages)
-	tokens := EstimateTotal(out)
-	target := int(float64(tokens) * clampRatio(expect))
+	first, end := len(messages), 0
 
 	for i := 0; i < lastEligible; i++ {
-		if tokens <= target {
-			break
-		}
 		msg, ok := out[i].ToMessage()
 		if !ok {
 			continue
 		}
-		before := EstimateTokens(out[i])
+
+		if _, trimmed := msg.Metadata["trimmed_text_blocks"]; trimmed || msg.Role == agentgo.RoleSystem {
+			continue
+		}
 		next, changed := trimLongTextBlocks(msg, s.cfg.TextThreshold, s.cfg.PreserveHead, s.cfg.PreserveTail)
 		if !changed {
 			continue
 		}
 		out[i] = newProjectedMessage(out[i], next)
-		tokens -= before - EstimateTokens(out[i])
+		first = min(first, i)
+		end = i + 1
 	}
 
-	return out, nil
+	if end == 0 {
+		return nil, nil
+	}
+	// Carry complete tool groups at both cut points.
+	for first > 0 && messages[first].GetRole() == agentgo.RoleTool {
+		first--
+	}
+	for end < len(messages) && messages[end].GetRole() == agentgo.RoleTool {
+		end++
+	}
+	return &agentgo.HistoryReplacement{Start: first, End: end, Messages: out[first:end]}, nil
 }
 
 func trimLongTextBlocks(msg agentgo.Message, threshold, preserveHead, preserveTail int) (agentgo.Message, bool) {

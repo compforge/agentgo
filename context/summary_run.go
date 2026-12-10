@@ -3,7 +3,6 @@ package context
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -31,151 +30,6 @@ type SummaryInfo struct {
 	Duration       time.Duration // wall time including LLM calls
 	ReadFiles      []string      // files read during compacted conversation
 	ModifiedFiles  []string      // files modified during compacted conversation
-}
-
-// summaryRunConfig configures one summary compaction execution.
-type summaryRunConfig struct {
-	Executor         *agentgo.ModelExecutor
-	Artifacts        agentgo.ArtifactManager
-	Model            agentgo.ChatModel
-	ContextWindow    int
-	ReserveTokens    int
-	KeepRecentTokens int
-	// Custom prompts — empty means use built-in defaults.
-	SystemPrompt        string
-	SummaryPrompt       string
-	UpdateSummaryPrompt string
-	TurnPrefixPrompt    string
-}
-
-func runSummaryCompaction(
-	ctx context.Context,
-	cfg summaryRunConfig,
-	msgs []agentgo.AgentMessage,
-	source []agentgo.AgentMessage,
-	stripImages bool,
-) ([]agentgo.AgentMessage, *SummaryInfo, error) {
-	cut := findCutPoint(msgs, cfg.KeepRecentTokens)
-	if cut.firstKeptIndex <= 0 {
-		return msgs, nil, nil
-	}
-
-	start := time.Now()
-
-	historyEnd := cut.firstKeptIndex
-	if cut.isSplitTurn && cut.turnStartIndex >= 0 {
-		historyEnd = cut.turnStartIndex
-	}
-
-	toSummarize := source[:historyEnd]
-	toKeep := msgs[cut.firstKeptIndex:]
-
-	if stripImages {
-		toSummarize = stripImageBlocks(toSummarize)
-	}
-
-	var previousSummary string
-	for _, m := range toSummarize {
-		if cs, ok := m.(ContextSummary); ok {
-			previousSummary = cs.Summary
-		}
-	}
-
-	historyOpts := []agentgo.CallOption{
-		agentgo.WithMaxTokens(int(float64(cfg.ReserveTokens) * 0.8)),
-		agentgo.WithThinking(agentgo.ThinkingOff),
-	}
-	prefixOpts := []agentgo.CallOption{
-		agentgo.WithMaxTokens(int(float64(cfg.ReserveTokens) * 0.5)),
-		agentgo.WithThinking(agentgo.ThinkingOff),
-	}
-
-	var summary string
-	historyExecution := summaryExecution(ctx, "summary-history")
-	prefixExecution := summaryExecution(ctx, "summary-turn-prefix")
-
-	needTurnPrefix := cut.isSplitTurn && cut.turnStartIndex >= 0
-	var turnPrefix []agentgo.AgentMessage
-	if needTurnPrefix {
-		turnPrefix = source[cut.turnStartIndex:cut.firstKeptIndex]
-		if stripImages {
-			turnPrefix = stripImageBlocks(turnPrefix)
-		}
-		needTurnPrefix = len(turnPrefix) > 0
-	}
-
-	prompts := summaryPrompts{
-		System:     cfg.SystemPrompt,
-		Summary:    cfg.SummaryPrompt,
-		Update:     cfg.UpdateSummaryPrompt,
-		TurnPrefix: cfg.TurnPrefixPrompt,
-	}
-
-	if needTurnPrefix {
-		// Run sequentially. ChatModel does not promise concurrent Generate safety,
-		// so split-turn summarization must not assume shared model instances are
-		// goroutine-safe.
-		if len(toSummarize) == 0 {
-			summary = "No prior history."
-		} else {
-			var err error
-			summary, err = generateSummary(ctx, cfg, historyExecution, prompts, toSummarize, previousSummary, historyOpts...)
-			if err != nil {
-				return nil, nil, fmt.Errorf("compaction: %w", err)
-			}
-		}
-
-		prefixSummary, err := generateTurnPrefixSummary(ctx, cfg, prefixExecution, prompts, turnPrefix, prefixOpts...)
-		if err != nil {
-			return nil, nil, fmt.Errorf("compaction turn prefix: %w", err)
-		}
-		if prefixSummary != "" {
-			summary += "\n\n---\n\n**Turn Context (split turn):**\n\n" + prefixSummary
-		}
-	} else {
-		var err error
-		summary, err = generateSummary(ctx, cfg, historyExecution, prompts, toSummarize, previousSummary, historyOpts...)
-		if err != nil {
-			return nil, nil, fmt.Errorf("compaction: %w", err)
-		}
-	}
-
-	allCompacted := source[:cut.firstKeptIndex]
-	readFiles, modifiedFiles := extractFileOps(allCompacted)
-	summary += formatFileOps(readFiles, modifiedFiles)
-
-	tokensBefore := EstimateTotal(msgs)
-	cs := ContextSummary{
-		Summary:       summary,
-		TokensBefore:  tokensBefore,
-		ReadFiles:     readFiles,
-		ModifiedFiles: modifiedFiles,
-		RawMessages:   sourceMessages(allCompacted),
-		Compacted:     len(allCompacted),
-		Kept:          len(toKeep),
-		SplitTurn:     needTurnPrefix,
-		Timestamp:     time.Now(),
-	}
-
-	result := make([]agentgo.AgentMessage, 0, 1+len(toKeep))
-	result = append(result, cs)
-	result = append(result, toKeep...)
-
-	info := &SummaryInfo{
-		TokensBefore:   tokensBefore,
-		TokensAfter:    EstimateTotal(result),
-		MessagesBefore: len(msgs),
-		MessagesAfter:  len(result),
-		CompactedCount: len(allCompacted),
-		KeptCount:      len(toKeep),
-		IsSplitTurn:    needTurnPrefix,
-		IsIncremental:  previousSummary != "",
-		SummaryLen:     len([]rune(summary)),
-		Duration:       time.Since(start),
-		ReadFiles:      readFiles,
-		ModifiedFiles:  modifiedFiles,
-	}
-	return result, info, nil
 }
 
 // summaryExecution derives a deterministic child coordinate when compaction is
@@ -271,6 +125,26 @@ func findCutPoint(msgs []agentgo.AgentMessage, keepTokens int) cutResult {
 		}
 	}
 	return cut
+}
+
+// summaryRange protects the fixed prefix and recent tool groups. In a long
+// single task the initiating user message remains before the checkpoint.
+func summaryRange(messages []agentgo.AgentMessage, recent int) (start, end int, split bool) {
+	for i, m := range messages {
+		if _, checkpoint := m.(ContextSummary); checkpoint || m.GetRole() == agentgo.RoleSystem {
+			start = i + 1
+		}
+	}
+	cut := findCutPoint(messages[start:], recent)
+	end = start + cut.firstKeptIndex
+	if cut.isSplitTurn {
+		if cut.turnStartIndex > 0 {
+			end = start + cut.turnStartIndex
+		} else {
+			start++
+		}
+	}
+	return start, end, cut.isSplitTurn
 }
 
 // extractFileOps scans messages for tool calls and extracts file paths.

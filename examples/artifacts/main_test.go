@@ -114,13 +114,13 @@ func TestArtifactTransformRebuildsRequestCoverage(t *testing.T) {
 			if err := run.Artifacts.AddArtifact(file, false); err != nil {
 				return err
 			}
-			transformer := fileTransformer()
-			input := agentgo.TransformContext{Artifacts: run.Artifacts, Messages: []agentgo.AgentMessage{userFile(file), userFile(file)}}
-			view, err := transformer.Transform(ctx, input)
+			project := projectFiles
+			input := agentgo.ProjectInput{Artifacts: run.Artifacts, Messages: []agentgo.AgentMessage{userFile(file), userFile(file)}}
+			view, err := project(ctx, input)
 			if err != nil {
 				return err
 			}
-			again, err := transformer.Transform(ctx, agentgo.TransformContext{Artifacts: run.Artifacts, Messages: view})
+			again, err := project(ctx, agentgo.ProjectInput{Artifacts: run.Artifacts, Messages: view})
 			if err != nil {
 				return err
 			}
@@ -129,7 +129,7 @@ func TestArtifactTransformRebuildsRequestCoverage(t *testing.T) {
 					t.Error("transform lost idempotence or Raw")
 				}
 			}
-			surviving, err := transformer.Transform(ctx, agentgo.TransformContext{Artifacts: run.Artifacts, Messages: view[1:]})
+			surviving, err := project(ctx, agentgo.ProjectInput{Artifacts: run.Artifacts, Messages: view[1:]})
 			if err != nil {
 				return err
 			}
@@ -137,7 +137,7 @@ func TestArtifactTransformRebuildsRequestCoverage(t *testing.T) {
 				t.Error("coverage was not rebuilt")
 			}
 			run.Artifacts.DeleteArtifact(file.ID())
-			without, err := transformer.Transform(ctx, input)
+			without, err := project(ctx, input)
 			if err != nil {
 				return err
 			}

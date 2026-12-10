@@ -65,39 +65,26 @@ func (s *SessionMemoryCompactor) SetSeedFn(fn func() (string, error)) {
 // Compact replaces history older than KeepRecentTokens with a ContextSummary
 // whose body is the seed text. When no seed is available it returns the view
 // unchanged, allowing a downstream SummaryCompactor to run.
-func (s *SessionMemoryCompactor) Compact(ctx context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
+func (s *SessionMemoryCompactor) Compact(ctx context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
 	messages := input.Messages
-	if expect >= 1 {
-		return messages, nil
-	}
 	if s.cfg.SeedFn == nil {
-		return messages, nil
+		return nil, nil
 	}
 	seed, err := s.cfg.SeedFn()
 	if err != nil {
 		// Seed errors are recoverable — let the pipeline fall through to LLM
 		// summary rather than aborting compaction entirely.
-		return messages, nil
+		return nil, nil
 	}
 	seed = strings.TrimSpace(seed)
 	if seed == "" {
-		return messages, nil
+		return nil, nil
 	}
 
-	source := rawSummaryView(messages)
-	cut := findCutPoint(messages, s.cfg.KeepRecentTokens)
-	if cut.firstKeptIndex <= 0 {
-		return messages, nil
+	first, keepStart, split := summaryRange(messages, s.cfg.KeepRecentTokens)
+	if keepStart <= first {
+		return nil, nil
 	}
-
-	// For split turns we include the preceding user turn start in the kept
-	// suffix — we cannot synthesize a turn-prefix summary without an LLM,
-	// but the seed is a living document that already tracks current state.
-	keepStart := cut.firstKeptIndex
-	if cut.isSplitTurn && cut.turnStartIndex >= 0 {
-		keepStart = cut.turnStartIndex
-	}
-
 	truncated, wasTruncated := truncateSeed(seed, s.cfg.MaxSeedRunes)
 	body := truncated
 	if wasTruncated {
@@ -106,7 +93,7 @@ func (s *SessionMemoryCompactor) Compact(ctx context.Context, input agentgo.Tran
 
 	start := time.Now()
 	tokensBefore := EstimateTotal(messages)
-	allCompacted := source[:keepStart]
+	allCompacted := rawSummaryView(messages[first:keepStart])
 	readFiles, modifiedFiles := extractFileOps(allCompacted)
 	body += formatFileOps(readFiles, modifiedFiles)
 
@@ -118,16 +105,11 @@ func (s *SessionMemoryCompactor) Compact(ctx context.Context, input agentgo.Tran
 		RawMessages:   sourceMessages(allCompacted),
 		Compacted:     len(allCompacted),
 		Kept:          len(messages) - keepStart,
-		SplitTurn:     cut.isSplitTurn,
+		SplitTurn:     split,
 		Timestamp:     start,
 	}
 
-	toKeep := messages[keepStart:]
-	result := make([]agentgo.AgentMessage, 0, 1+len(toKeep))
-	result = append(result, cs)
-	result = append(result, toKeep...)
-
-	return result, nil
+	return &agentgo.HistoryReplacement{Start: first, End: keepStart, Summarized: true, Messages: []agentgo.AgentMessage{cs}}, nil
 }
 
 // truncateSeed enforces MaxSeedRunes by trimming at a line boundary. When the

@@ -7,7 +7,7 @@ import (
 )
 
 // compactContext prepares a candidate; only acceptContext may publish it.
-func compactContext(ctx context.Context, manager ContextManager, execution Execution, input TransformContext, sink eventSink) (result ContextCommitResult, err error) {
+func compactContext(ctx context.Context, config LoopConfig, execution Execution, input CompactInput, sink eventSink) (result ContextCommitResult, err error) {
 	sink.emit(Event{Type: EventContextPrepareStart, Execution: executionRef(execution), ContextOperation: ContextCompact})
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -15,22 +15,25 @@ func compactContext(ctx context.Context, manager ContextManager, execution Execu
 		}
 		sink.emit(Event{Type: EventContextPrepareEnd, Execution: executionRef(execution), ContextOperation: ContextCompact, Err: err})
 	}()
-	return manager.Compact(ctx, input, CompactReasonThreshold)
+	if config.Compactor != nil {
+		return prepareReplacement(ctx, config.Compactor, input, CompactReasonThreshold)
+	}
+	return config.ContextManager.Compact(ctx, input, CompactReasonThreshold)
 }
 
-// transformContextView runs once against the accepted baseline for this request.
-func transformContextView(ctx context.Context, manager ContextManager, execution Execution, input TransformContext, sink eventSink) (view []AgentMessage, err error) {
-	sink.emit(Event{Type: EventContextPrepareStart, Execution: executionRef(execution), ContextOperation: ContextTransform})
+// projectContextView projects a candidate input and reports preparation errors.
+func projectContextView(ctx context.Context, project ProjectFunc, execution Execution, input ProjectInput, sink eventSink) (view []AgentMessage, err error) {
+	sink.emit(Event{Type: EventContextPrepareStart, Execution: executionRef(execution), ContextOperation: ContextProject})
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("transform context panicked: %v", recovered)
 		}
-		sink.emit(Event{Type: EventContextPrepareEnd, Execution: executionRef(execution), ContextOperation: ContextTransform, Err: err})
+		sink.emit(Event{Type: EventContextPrepareEnd, Execution: executionRef(execution), ContextOperation: ContextProject, Err: err})
 	}()
-	return manager.Transform(ContextWithExecution(ctx, execution), input)
+	return project(ContextWithExecution(ctx, execution), input)
 }
 
-func recoverContext(ctx context.Context, manager ContextManager, execution Execution, input TransformContext, cause error, sink eventSink) (recovery ContextRecoveryResult, err error) {
+func recoverContext(ctx context.Context, config LoopConfig, execution Execution, input CompactInput, cause error, sink eventSink) (recovery ContextRecoveryResult, err error) {
 	sink.emit(Event{Type: EventContextPrepareStart, Execution: executionRef(execution), ContextOperation: ContextRecoverOverflow})
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -38,7 +41,17 @@ func recoverContext(ctx context.Context, manager ContextManager, execution Execu
 		}
 		sink.emit(Event{Type: EventContextPrepareEnd, Execution: executionRef(execution), ContextOperation: ContextRecoverOverflow, Err: err})
 	}()
-	return manager.RecoverOverflow(ctx, input, cause)
+	if config.Compactor != nil {
+		result, err := prepareReplacement(ctx, config.Compactor, input, CompactReasonOverflow)
+		if err != nil {
+			return ContextRecoveryResult{}, err
+		}
+		if !result.Changed {
+			return ContextRecoveryResult{}, fmt.Errorf("no complete history range could be compacted: %w", cause)
+		}
+		return ContextRecoveryResult{View: result.Messages, CommitMessages: result.Messages, ShouldCommit: true, Changed: true, Compaction: result.Compaction}, nil
+	}
+	return config.ContextManager.RecoverOverflow(ctx, input, cause)
 }
 
 func waitForRetry(ctx context.Context, execution Execution, delay time.Duration, sink eventSink) (err error) {
@@ -54,4 +67,20 @@ func waitForRetry(ctx context.Context, execution Execution, delay time.Duration,
 	case <-timer.C:
 		return ctx.Err()
 	}
+}
+
+func prepareReplacement(ctx context.Context, policy Compactor, input CompactInput, reason CompactReason) (ContextCommitResult, error) {
+	r, err := policy.Compact(ctx, input, reason)
+	if err != nil {
+		return ContextCommitResult{}, err
+	}
+	view, err := r.Apply(input.Messages)
+	if err != nil {
+		return ContextCommitResult{}, err
+	}
+	result := ContextCommitResult{Messages: view, Changed: r != nil}
+	if r != nil {
+		result.Compaction = &CompactionInfo{Summarized: r.Summarized, Reason: reason, MessagesBefore: len(input.Messages), MessagesAfter: len(view), TokensBefore: EstimateMessages(input.Messages), TokensAfter: EstimateMessages(view)}
+	}
+	return result, nil
 }

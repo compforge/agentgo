@@ -36,18 +36,20 @@ func TestArtifactHookAndTransformRuntime(t *testing.T) {
 			t.Error("extension did not receive the Agent's manager")
 		}
 	}
-	engine := agentcontext.NewEngine(agentcontext.EngineConfig{ContextWindow: 32000,
-		Transformers: []agentcontext.Transformer{agentcontext.TransformFunc(func(_ context.Context, input agentgo.TransformContext) ([]agentgo.AgentMessage, error) {
-			check(input.Artifacts)
-			if _, ok := input.Artifacts.GetArtifact("initial"); !ok {
-				t.Error("BeforeRun material not available to transformer")
-			}
-			transformed++
-			return input.Messages, nil
-		})},
-	})
+	engine := agentcontext.NewEngine(agentcontext.EngineConfig{ContextWindow: 32000})
+	project := func(_ context.Context, input agentgo.ProjectInput) ([]agentgo.AgentMessage, error) {
+
+		if _, mutable := input.Artifacts.(agentgo.ArtifactManager); mutable {
+			t.Fatal("projection received write capability")
+		}
+		if _, ok := input.Artifacts.GetArtifact("initial"); !ok {
+			t.Error("BeforeRun material not available to transformer")
+		}
+		transformed++
+		return input.Messages, nil
+	}
 	agent := agentgo.NewAgent(
-		agentgo.WithModel(executionTestModel{reply: "done"}), agentgo.WithContextManager(engine),
+		agentgo.WithModel(executionTestModel{reply: "done"}), agentgo.WithContextManager(engine), agentgo.WithProject(project),
 		agentgo.WithBeforeRun(func(_ context.Context, run agentgo.BeforeRunContext) error {
 			// A new admission has its own staged manager; extensions within the
 			// accepted run share it. Material values survive across runs.
@@ -317,7 +319,7 @@ func TestArtifactSnapshotValidationIsAtomic(t *testing.T) {
 }
 
 func TestArtifactAgentAndNestedLoopIsolation(t *testing.T) {
-	sharedTransformer := agentcontext.TransformFunc(func(_ context.Context, input agentgo.TransformContext) ([]agentgo.AgentMessage, error) {
+	sharedTransformer := agentgo.ProjectFunc(func(_ context.Context, input agentgo.ProjectInput) ([]agentgo.AgentMessage, error) {
 		if len(input.Artifacts.ListArtifacts()) != 1 {
 			t.Error("transformer leaked another Agent's material")
 		}
@@ -325,7 +327,7 @@ func TestArtifactAgentAndNestedLoopIsolation(t *testing.T) {
 	})
 	for _, id := range []string{"first", "second"} {
 		agent := agentgo.NewAgent(agentgo.WithModel(executionTestModel{reply: "done"}),
-			agentgo.WithContextManager(agentcontext.NewEngine(agentcontext.EngineConfig{ContextWindow: 32000, Transformers: []agentcontext.Transformer{sharedTransformer}})),
+			agentgo.WithProject(sharedTransformer),
 			agentgo.WithBeforeRun(func(_ context.Context, run agentgo.BeforeRunContext) error {
 				if len(run.Artifacts.ListArtifacts()) != 0 {
 					t.Error("new Agent inherited material")
@@ -380,18 +382,18 @@ func TestArtifactCompactionRuntime(t *testing.T) {
 				Compactor: agentcontext.NewSummaryCompactor(agentcontext.FullSummaryConfig{
 					Model: summaryModel, ContextWindow: 1024, ReserveTokens: 128, KeepRecentTokens: 1,
 				}),
-				Transformers: []agentcontext.Transformer{agentcontext.TransformFunc(func(_ context.Context, input agentgo.TransformContext) ([]agentgo.AgentMessage, error) {
-					transforms++
-					if input.Artifacts != manager {
-						t.Error("compaction view lost material capability")
-					}
-					return input.Messages, nil
-				})},
 			})
+			project := func(_ context.Context, input agentgo.ProjectInput) ([]agentgo.AgentMessage, error) {
+				transforms++
+				if _, ok := input.Artifacts.GetArtifact("material"); !ok {
+					t.Error("compaction view lost material capability")
+				}
+				return input.Messages, nil
+			}
 			if mode == "overflow" {
 				engine.SetContextWindow(64000)
 			}
-			agent := agentgo.NewAgent(agentgo.WithModel(executionTestModel{reply: "done"}), agentgo.WithContextManager(engine),
+			agent := agentgo.NewAgent(agentgo.WithModel(executionTestModel{reply: "done"}), agentgo.WithContextManager(engine), agentgo.WithProject(project),
 				agentgo.WithBeforeRun(func(_ context.Context, run agentgo.BeforeRunContext) error {
 					manager = run.Artifacts
 					return run.Artifacts.AddArtifact(runtimeArtifact{"material", "kept"}, false)
@@ -423,7 +425,7 @@ func TestArtifactCompactionRuntime(t *testing.T) {
 			if agent.State().Error != "" {
 				t.Fatal(agent.State().Error)
 			}
-			if summaryCalls != 1 || transforms != modelCalls {
+			if summaryCalls != 1 || transforms != 3 {
 				t.Fatalf("summary=%d transforms=%d", summaryCalls, transforms)
 			}
 			if got := artifactMap(agent.State().Artifacts); got["material"] != "kept" {

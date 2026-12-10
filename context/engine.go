@@ -33,10 +33,8 @@ type EngineConfig struct {
 	// conservative default is used.
 	ReserveTokens int
 	// Compactor owns the complete reduction policy. The engine only computes
-	// the target ratio from the accepted baseline. The policy owns the rewrite.
+	// when to request a candidate. The policy chooses the interval.
 	Compactor Compactor
-	// Transformers build the request view on every call, independently of pressure.
-	Transformers []Transformer
 	// OnCompact is called when threshold compaction rewrites the baseline candidate.
 	OnCompact func(RewriteEvent)
 	// OnRecover is called when RecoverOverflow rewrites the prompt view.
@@ -97,8 +95,7 @@ func NewEngine(cfg EngineConfig) *ContextEngine {
 	return engine
 }
 
-// NewDefaultEngine creates a ContextEngine with the default compactor: domain
-// message reduction, cheap generic projections, then full summary.
+// NewDefaultEngine creates a ContextEngine with the default threshold-triggered summary policy.
 //
 // This is the recommended entry point for applications that want context
 // management without custom compactor wiring.
@@ -109,16 +106,7 @@ func NewDefaultEngine(model agentgo.ChatModel, contextWindow int) *ContextEngine
 	reserve := defaultEngineReserve(contextWindow)
 	return NewEngine(EngineConfig{
 		ContextWindow: contextWindow,
-		Compactor: Chain(
-			NewMessageCompactor(),
-			NewToolResultCompactor(ToolResultMicrocompactConfig{}),
-			NewLightTrimCompactor(LightTrimConfig{}),
-			NewSummaryCompactor(FullSummaryConfig{
-				Model:         model,
-				ContextWindow: contextWindow,
-				ReserveTokens: reserve,
-			}),
-		),
+		Compactor:     NewSummaryCompactor(FullSummaryConfig{Model: model, ContextWindow: contextWindow, ReserveTokens: reserve}),
 	})
 }
 
@@ -210,9 +198,13 @@ func (e *ContextEngine) Snapshot() *agentgo.ContextSnapshot {
 // compactThreshold prepares an explicit baseline rewrite under pressure. Includes a circuit breaker: after maxFailures consecutive
 // compression errors, threshold compaction skips one cycle, reports the skipped state, then
 // re-arms itself in a half-open state so later calls can retry compression.
-func (e *ContextEngine) compactThreshold(ctx context.Context, input agentgo.TransformContext) (agentgo.ContextCommitResult, error) {
+func (e *ContextEngine) compactThreshold(ctx context.Context, input agentgo.CompactInput) (agentgo.ContextCommitResult, error) {
 	msgs := input.Messages
-	if e.cfg.ContextWindow <= 0 || e.estimateUsage(msgs).Tokens <= e.threshold(e.cfg.ContextWindow) {
+	tokens := e.estimateUsage(msgs).Tokens
+	if input.RequestTokens != nil {
+		tokens = *input.RequestTokens
+	}
+	if e.cfg.ContextWindow <= 0 || tokens < e.threshold(e.cfg.ContextWindow) {
 		return agentgo.ContextCommitResult{Messages: msgs, Usage: ptrUsage(e.estimateUsage(msgs))}, nil
 	}
 
@@ -246,7 +238,7 @@ func (e *ContextEngine) compactThreshold(ctx context.Context, input agentgo.Tran
 		return agentgo.ContextCommitResult{Messages: msgs, Usage: usage}, nil
 	}
 
-	r, err := e.apply(ctx, input, false)
+	r, err := e.apply(ctx, input, agentgo.CompactReasonThreshold)
 	if err != nil {
 		e.mu.Lock()
 		e.consecutiveFailures++
@@ -278,12 +270,12 @@ func (e *ContextEngine) compactThreshold(ctx context.Context, input agentgo.Tran
 // Compact performs a forced rewrite suitable for explicit committed actions
 // such as /compact. The caller should replace its runtime baseline with the
 // returned Messages when Changed is true.
-func (e *ContextEngine) Compact(ctx context.Context, input agentgo.TransformContext, reason agentgo.CompactReason) (agentgo.ContextCommitResult, error) {
+func (e *ContextEngine) Compact(ctx context.Context, input agentgo.CompactInput, reason agentgo.CompactReason) (agentgo.ContextCommitResult, error) {
 	msgs := input.Messages
 	if reason == agentgo.CompactReasonThreshold {
 		return e.compactThreshold(ctx, input)
 	}
-	r, err := e.apply(ctx, input, true)
+	r, err := e.apply(ctx, input, reason)
 	if err != nil {
 		return agentgo.ContextCommitResult{}, err
 	}
@@ -301,9 +293,9 @@ func (e *ContextEngine) Compact(ctx context.Context, input agentgo.TransformCont
 // RecoverOverflow performs a forced rewrite after a provider reports context
 // overflow. When ShouldCommit is true, CommitMessages should become the new
 // runtime baseline before retrying.
-func (e *ContextEngine) RecoverOverflow(ctx context.Context, input agentgo.TransformContext, _ error) (agentgo.ContextRecoveryResult, error) {
+func (e *ContextEngine) RecoverOverflow(ctx context.Context, input agentgo.CompactInput, _ error) (agentgo.ContextRecoveryResult, error) {
 	msgs := input.Messages
-	r, err := e.apply(ctx, input, true)
+	r, err := e.apply(ctx, input, agentgo.CompactReasonOverflow)
 	if err != nil {
 		return agentgo.ContextRecoveryResult{}, err
 	}
@@ -361,30 +353,21 @@ func newCompactionInfo(reason agentgo.CompactReason, committed bool, before []ag
 	}
 }
 
-func (e *ContextEngine) apply(ctx context.Context, input agentgo.TransformContext, force bool) (applyResult, error) {
+func (e *ContextEngine) apply(ctx context.Context, input agentgo.CompactInput, reason agentgo.CompactReason) (applyResult, error) {
 	msgs := input.Messages
 	view := copyMessages(msgs)
-	before := EstimateContextTokens(view).Tokens
 	if e.cfg.Compactor == nil {
 		usage := ptrUsage(e.estimateUsage(view))
 		e.setLastState(view, usage, "candidate", false, nil)
 		return applyResult{View: view, Usage: usage}, nil
 	}
 
-	expect := 0.0
-	if !force {
-		window := e.cfg.ContextWindow
-		threshold := e.threshold(window)
-		if window <= 0 || before <= threshold {
-			usage := ptrUsage(e.estimateUsage(view))
-			e.setLastState(view, usage, "candidate", false, nil)
-			return applyResult{View: view, Usage: usage}, nil
-		}
-		expect = float64(threshold) / float64(before)
-	}
-
 	input.Messages = view
-	next, err := e.cfg.Compactor.Compact(ctx, input, clampRatio(expect))
+	replacement, err := e.cfg.Compactor.Compact(ctx, input, reason)
+	if err != nil {
+		return applyResult{}, err
+	}
+	next, err := replacement.Apply(msgs)
 	if err != nil {
 		return applyResult{}, err
 	}
@@ -392,11 +375,17 @@ func (e *ContextEngine) apply(ctx context.Context, input agentgo.TransformContex
 	// equality detects that rewrite while true no-ops retain valid calibration.
 	changed := !reflect.DeepEqual(next, msgs)
 	if changed {
-		next = InvalidateUsage(next)
+		copy(next[replacement.Start:], InvalidateUsage(next[replacement.Start:]))
 	} else {
 		next = view
 	}
-	info := summaryInfoFromView(next)
+	var info *SummaryInfo
+	if changed && replacement.Summarized {
+		info = summaryInfoFromView(replacement.Messages)
+		if info != nil {
+			info.TokensAfter = EstimateTotal(next)
+		}
+	}
 	usage := ptrUsage(e.estimateUsage(next))
 	e.setLastState(next, usage, "candidate", changed, info)
 	return applyResult{View: next, Usage: usage, Changed: changed, Info: info}, nil

@@ -74,7 +74,7 @@ func main() {
 ```text
 AgentMessage
     ─Compact + accept─▶ baseline AgentMessage
-    ─Transformer─▶ request AgentMessage
+    ─Project─▶ request AgentMessage
     ─ToMessage─▶ model Message
     ─Model / Tool─▶ Event stream
     ─commit─▶ AgentMessage history
@@ -82,7 +82,7 @@ AgentMessage
 
 `Artifact` 表达独立于消息历史的业务材料。应用通过实现 `ID()` 和 `Kind()` 定义自己的内容类型，通过运行时提供的 `Artifacts` 能力新增、读取、列举、替换或删除材料。ID 在一个 Manager 内唯一，分类和内容含义由业务定义。
 
-调用方仍然只需传入消息。AgentGo 创建并管理 Manager；业务在 `WithBeforeRun` 中通过 `run.Artifacts` 提取初始材料，Turn Hook 和 Model/Tool Middleware 接收相同能力。`context.Transformer` 通过 `TransformContext{Messages, Artifacts}` 决定材料如何进入每次模型请求，例如只展开一次内容、在其他位置保留引用。材料随同一个 Agent 跨 Run 保留，消息压缩不清空材料；`AgentState.Artifacts` 支持快照与 codec 恢复。提取、消息关联、呈现和持久化时机由应用负责。[离线示例](examples/artifacts) 无需 API key 即可展示完整流程：
+调用方仍然只需传入消息。AgentGo 创建并管理 Manager；业务在 `WithBeforeRun` 中通过 `run.Artifacts` 提取初始材料，Turn Hook 和 Model/Tool Middleware 接收相同能力。`agentgo.ProjectFunc` 通过 `ProjectInput{Messages, Artifacts}` 决定材料如何进入每次模型请求，例如只展开一次内容、在其他位置保留引用。材料随同一个 Agent 跨 Run 保留，消息压缩不清空材料；`AgentState.Artifacts` 支持快照与 codec 恢复。提取、消息关联、呈现和持久化时机由应用负责。[离线示例](examples/artifacts) 无需 API key 即可展示完整流程：
 
 ```bash
 go run ./examples/artifacts
@@ -92,7 +92,9 @@ go run ./examples/artifacts
 
 `AgentState` 是 Loop 自己拥有的执行状态。对于 stateful `Agent`，`AgentSnapshot` 还会聚合已经被 Agent 接受、但尚未交给 Loop 的 steering 和 follow-up 输入。两者都感知 codec，但不绑定存储或传输方式。`agentgo.NewCodec` 会注册 AgentGo 内置状态类型；应用只需用一个稳定 TypeID 注册自己的具体 `AgentMessage` 和 `Artifact` 类型。字段通过 `codec` tag 主动参与编码，特殊 wire 表示则使用自定义 Handler。同一份编码快照可用于持久化、进程交接或未来的 RPC 协议。
 
-使用 `agentgo/context` 的压缩策略时，将 `context.CodecOptions()` 加入 codec 配置，以保留压缩表示、Raw 和 usage 失效状态。Compact 和 Transformer 均可访问 messages 与 artifacts：前者维护长期基线，后者在每次模型请求前构造视图，与预算无关。
+通过 `agentgo.WithCompactor(compactAt, context.NewSummaryCompactor(cfg))` 设置输入 token 阈值。预算包括 system、工具 schema 和投影后的消息。低于阈值时直接发送已准备的请求。触发压缩时只替换选中的历史区间，保留近期完整工具组。
+
+使用 `agentgo/context` 的压缩策略时，将 `context.CodecOptions()` 加入 codec 配置，以保留压缩表示、Raw 和 usage 失效状态。Compact 和 Project 均可访问 messages 与 artifacts：前者维护长期基线，后者在每次模型请求前构造视图，与预算无关。
 
 ```go
 stateCodec, _ := agentgo.NewCodec(
@@ -145,7 +147,7 @@ Hook 参数中的 State / Snapshot 是回调入口快照。`AfterTurn` 写入的
 | 业务材料 | `Artifact` / `ArtifactManager` |
 | 工具能力 | `Tool` 及其可选接口 |
 | 工具授权 | `ToolGate` |
-| Context 投影与恢复 | `ContextManager` |
+| 请求投影与阈值压缩 | `WithProject` / `WithCompactor` |
 | 压缩策略 | `context.Compactor` |
 | Stateful Agent 恢复与收尾 | `AgentSnapshot` / `WithSnapshotLoader` / `WithBeforeRun` / `WithAfterRun` |
 | Turn 准备与状态观察 | `WithBeforeTurn` / `WithAfterTurn` |
