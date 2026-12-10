@@ -128,6 +128,18 @@ func WithCompactor(at int, policy Compactor) AgentOption {
 	return func(a *Agent) { a.compactAt, a.compactor = at, policy }
 }
 
+// WithMaxInputTokens sets the estimated conversation input limit after output
+// headroom has been reserved. Zero disables the limit.
+func WithMaxInputTokens(limit int) AgentOption {
+	return func(a *Agent) { a.maxInputTokens = limit }
+}
+
+// WithBackgroundCompaction enables non-blocking compaction at a positive soft
+// threshold. The background state is owned by this Agent's session.
+func WithBackgroundCompaction(at int, background *BackgroundCompaction) AgentOption {
+	return func(a *Agent) { a.backgroundCompactAt = at; a.backgroundCompaction = background }
+}
+
 // WithContextManager sets the context lifecycle manager.
 // When configured, it drives threshold compaction, overflow recovery, and usage
 // reporting. The agent auto-wires context-token estimation and the context

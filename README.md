@@ -108,6 +108,8 @@ go run ./examples/artifacts
 
 Pass `agentgo.WithCompactor(compactAt, context.NewSummaryCompactor(cfg))` to compact a middle range when the assembled request reaches the input-token threshold. System messages and tool schemas count toward the budget. An optional `WithProject` derives the request view. The loop reuses that view below threshold and rebuilds after a committed rewrite or late steering.
 
+Use `WithMaxInputTokens` to enforce a conversation input limit after model middleware. Set `WithBackgroundCompaction(softAt, agentgo.NewBackgroundCompaction(sessionCtx, policy))` to prepare checkpoints without blocking the loop. The policy configured through `WithCompactor` handles synchronous budget recovery. Cancel the session context when the session ends. See [context compaction](docs/kernel.md#软阈值与硬输入限制).
+
 When using `agentgo/context` compaction, add `context.CodecOptions()` to the codec configuration to preserve compacted views, Raw, and invalidated usage. Both Compactor and Project receive messages and artifacts: compaction maintains the baseline; transformation builds each request view independently of budget.
 
 ```go

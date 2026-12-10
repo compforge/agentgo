@@ -51,9 +51,9 @@ func callLLMWithRetry(ctx context.Context, agentCtx *AgentContext, config LoopCo
 			return Message{}, info, err
 		}
 
-		// Context overflow: compact and retry once (not a normal retry)
-		if IsContextOverflow(err) {
-			return recoverOverflow(ctx, agentCtx, config, turnIndex, attempt+1, sink, err, steer)
+		// Local budget rejection and provider overflow share bounded recovery.
+		if IsContextOverflow(err) || errors.Is(err, ErrContextBudgetExceeded) {
+			return recoverRequestContext(ctx, agentCtx, config, turnIndex, attempt+1, sink, err, steer)
 		}
 
 		// User cancellation is never retryable: the next attempt would just
@@ -98,14 +98,33 @@ func callLLMWithRetry(ctx context.Context, agentCtx *AgentContext, config LoopCo
 	return Message{}, lastInfo, lastErr
 }
 
-// recoverOverflow attempts to compact the context via the ContextManager and
-// retry the LLM call. If no ContextManager is configured, the original error
-// is returned.
-func recoverOverflow(ctx context.Context, agentCtx *AgentContext, config LoopConfig, turnIndex, attempt int, sink eventSink, originalErr error, steer func() ([]AgentMessage, error)) (Message, llmCallInfo, error) {
+// recoverRequestContext tries a ready checkpoint, then at most one synchronous
+// compaction for a locally rejected or provider-overflowing request.
+func recoverRequestContext(ctx context.Context, agentCtx *AgentContext, config LoopConfig, turnIndex, attempt int, sink eventSink, originalErr error, steer func() ([]AgentMessage, error)) (Message, llmCallInfo, error) {
 	failedExecution := newModelExecution(turnIndex, attempt-1).Execution
-	if config.ContextManager == nil && config.Compactor == nil {
-		return Message{}, llmCallInfo{Execution: failedExecution}, &ContextOverflowError{Cause: fmt.Errorf("no compaction configured: %w", originalErr)}
+	if config.BackgroundCompaction != nil {
+		changed, err := acceptBackground(agentCtx, config, sink)
+		if err != nil {
+			return Message{}, llmCallInfo{Execution: failedExecution}, err
+		}
+		if changed {
+			sink.emit(Event{Type: EventRetry, Execution: executionRef(failedExecution), Err: originalErr, RetryInfo: &RetryInfo{MaxRetries: 1}})
+			msg, info, err := callLLMView(ctx, agentCtx, config, turnIndex, attempt, sink, steer, nil)
+			if !errors.Is(err, ErrContextBudgetExceeded) && !IsContextOverflow(err) {
+				return msg, info, err
+			}
+			attempt++
+			failedExecution = info.Execution
+			originalErr = err
+		}
 	}
+	if config.ContextManager == nil && config.Compactor == nil {
+		if IsContextOverflow(originalErr) {
+			originalErr = &ContextOverflowError{Cause: fmt.Errorf("no compaction configured: %w", originalErr)}
+		}
+		return Message{}, llmCallInfo{Execution: failedExecution}, originalErr
+	}
+	config.BackgroundCompaction.cancelPending()
 
 	sink.emit(Event{
 		Type:      EventRetry,
@@ -113,18 +132,33 @@ func recoverOverflow(ctx context.Context, agentCtx *AgentContext, config LoopCon
 		Err:       originalErr,
 		RetryInfo: &RetryInfo{
 			MaxRetries: 1,
-			Err:        fmt.Errorf("context overflow detected, compacting and retrying"),
+			Err:        fmt.Errorf("context budget recovery, compacting and retrying"),
 		},
 	})
 
-	compactExecution := newCompactExecution(turnIndex, CompactReasonOverflow, 1)
+	reason := CompactReasonOverflow
+	var budget *ContextBudgetError
+	if errors.As(originalErr, &budget) {
+		reason = CompactReasonBudget
+	}
+	compactExecution := newCompactExecution(turnIndex, reason, 1)
 	recoveryCtx := ContextWithExecution(ctx, compactExecution)
 	staged := stageArtifacts(config.artifacts)
-	recovery, err := recoverContext(recoveryCtx, config, compactExecution, compactionInput(agentCtx, config, staged, sink), originalErr, sink)
+	input := compactionInput(agentCtx, config, staged, sink)
+	if budget != nil {
+		input.RequestTokens = &budget.InputTokens
+	}
+	recovery, err := recoverContext(recoveryCtx, config, compactExecution, input, reason, originalErr, sink)
 	if err != nil {
+		if errors.Is(originalErr, ErrContextBudgetExceeded) {
+			return Message{}, llmCallInfo{Execution: failedExecution}, errors.Join(originalErr, fmt.Errorf("compaction failed: %w", err))
+		}
 		return Message{}, llmCallInfo{Execution: failedExecution}, &ContextOverflowError{Cause: fmt.Errorf("compaction failed: %w", err)}
 	}
-	if len(recovery.View) == 0 {
+	if len(recovery.View) == 0 && !recovery.ShouldCommit {
+		if errors.Is(originalErr, ErrContextBudgetExceeded) {
+			return Message{}, llmCallInfo{Execution: failedExecution}, originalErr
+		}
 		return Message{}, llmCallInfo{Execution: failedExecution}, &ContextOverflowError{Cause: errors.New("compaction returned empty prompt view")}
 	}
 	// A transient recovery view belongs only to this retry. It cannot overwrite
@@ -169,6 +203,11 @@ func callLLMView(ctx context.Context, agentCtx *AgentContext, config LoopConfig,
 		execution.ParentID = parent.ID
 	}
 	info := llmCallInfo{Execution: execution.Execution}
+	if attempt == 1 {
+		if _, err := acceptBackground(agentCtx, config, sink); err != nil {
+			return Message{}, info, err
+		}
+	}
 	messages := copyMessages(agentCtx.Messages)
 	if retryView != nil {
 		messages = copyMessages(retryView)
@@ -189,7 +228,7 @@ func callLLMView(ctx context.Context, agentCtx *AgentContext, config LoopConfig,
 		return Message{}, info, &contextPreparationError{cause: err}
 	}
 	changed := false
-	if attempt == 1 && (config.Compactor != nil && config.CompactAt > 0 || config.Compactor == nil && config.ContextManager != nil) {
+	if attempt == 1 && config.BackgroundCompaction == nil && (config.Compactor != nil && config.CompactAt > 0 || config.Compactor == nil && config.ContextManager != nil) {
 		tokens, err := EstimateRequestTokens(request)
 		if err != nil {
 			return Message{}, info, &contextPreparationError{cause: err}
@@ -229,7 +268,14 @@ func callLLMView(ctx context.Context, agentCtx *AgentContext, config LoopConfig,
 			return Message{}, info, &contextPreparationError{cause: err}
 		}
 	}
-	sink.emit(Event{Type: EventContextProjected, Execution: executionRef(execution.Execution), ContextItems: CollectContextItems(view)})
+	background := attempt == 1 && config.BackgroundCompaction != nil && config.CompactAt > 0
+	reportProjected := func() {
+		sink.emit(Event{Type: EventContextProjected, Execution: executionRef(execution.Execution), ContextItems: CollectContextItems(view)})
+	}
+	if !background && config.MaxInputTokens <= 0 {
+		reportProjected()
+	}
+
 	execution.Request = request
 	execution.Artifacts = config.artifacts
 	// Only the conversation call projects stream facts into live message events.
@@ -243,7 +289,24 @@ func callLLMView(ctx context.Context, agentCtx *AgentContext, config LoopConfig,
 			emitConversationProgress(*event.ModelStream, execution.Execution, sink, &started)
 		}
 	})
-	result, err := config.ModelExecutor.Call(ctx, config.Model, execution)
+	var admit func(LLMRequest) error
+	if config.MaxInputTokens > 0 || background {
+		admit = func(req LLMRequest) error {
+			tokens, err := EstimateRequestTokens(req)
+			if err != nil {
+				return &contextPreparationError{cause: err}
+			}
+			if config.MaxInputTokens > 0 && tokens > config.MaxInputTokens {
+				return &ContextBudgetError{InputTokens: tokens, MaxInputTokens: config.MaxInputTokens}
+			}
+			if background && tokens >= config.CompactAt {
+				config.BackgroundCompaction.start(agentCtx, config, turnIndex, tokens, request.Tools, sink)
+			}
+			reportProjected()
+			return nil
+		}
+	}
+	result, err := config.ModelExecutor.call(ctx, config.Model, execution, admit)
 	if err == nil && !started {
 		sink.emit(Event{Type: EventMessageStart, Execution: executionRef(execution.Execution), Message: result.Message})
 	}
@@ -338,12 +401,13 @@ func prepareModelRequest(ctx context.Context, conversation *AgentContext, config
 }
 
 func buildModelRequest(agentCtx *AgentContext, config LoopConfig, messages []AgentMessage) LLMRequest {
+	return buildRequestWithTools(agentCtx, config, messages, buildToolSpecs(agentCtx.Tools))
+}
+
+func buildRequestWithTools(agentCtx *AgentContext, config LoopConfig, messages []AgentMessage, toolSpecs []ToolSpec) LLMRequest {
 	// Stage 2: AgentMessage[] → Message[] + repair tool-call / tool-result
 	// pairing for provider compatibility.
 	llmMessages := RepairMessageSequence(ToMessages(messages))
-
-	// Build tool specs
-	toolSpecs := buildToolSpecs(agentCtx.Tools)
 
 	// Prepend the static system prompt as first message(s). Keeping it at the
 	// head and byte-stable across turns lets providers with prefix-based

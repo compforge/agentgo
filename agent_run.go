@@ -13,6 +13,10 @@ func (a *Agent) buildConfig(continuing bool) LoopConfig {
 	a.skipNextInitialSteeringPoll = false
 	initialState := a.stateLocked()
 	initialState.Progress = activateRunProgress(initialState.Progress, continuing)
+	compactAt := a.compactAt
+	if a.backgroundCompaction != nil {
+		compactAt = a.backgroundCompactAt
+	}
 
 	return LoopConfig{
 		artifacts:                a.artifacts,
@@ -26,7 +30,9 @@ func (a *Agent) buildConfig(continuing bool) LoopConfig {
 		ContextManager:           a.contextManager,
 		Project:                  a.project,
 		Compactor:                a.compactor,
-		CompactAt:                a.compactAt,
+		CompactAt:                compactAt,
+		MaxInputTokens:           a.maxInputTokens,
+		BackgroundCompaction:     a.backgroundCompaction,
 		ToolResultMessageFactory: a.toolResultFactory,
 		CommitContext: func(result ContextCommitResult) error {
 			values, err := artifactValues(result.Artifacts)

@@ -21,7 +21,7 @@ func TestModelRequestAfterMiddleware(t *testing.T) {
 	}, OnEvent: func(e Event) { events = append(events, e) }})
 	_, err := executor.execute(t.Context(), ModelExecution{Execution: Execution{ID: "m", Kind: ExecutionKindModel, Attempt: 1},
 		Request: LLMRequest{Messages: []Message{UserMsg("before")}},
-	}, func(_ context.Context, call ModelExecution, _ func(Event)) (ModelResult, error) {
+	}, nil, func(_ context.Context, call ModelExecution, _ func(Event)) (ModelResult, error) {
 		call.Request.Messages[0].Content[0].Text = "mutated"
 		call.Request.Messages[0].Content[1].ToolCall.Args[5] = '2'
 		call.Request.Messages[0].Metadata["source"] = "executor"
