@@ -65,6 +65,24 @@ func main() {
 }
 ```
 
+## Code Mode
+
+For a multi-step lookup, register `codemode` as one model-facing tool. Pass the existing tools that scripts may call. Initialize the QuickJS/WASM engine once and reuse it across turns:
+
+```go
+// import "github.com/compforge/agentgo/tools/codemode"
+code, err := codemode.New(ctx, codemode.Limits{}, search, read)
+if err != nil {
+    return err
+}
+defer code.Close(context.Background())
+agent := agentgo.NewAgent(agentgo.WithModel(model), agentgo.WithTools(code))
+```
+
+A script such as `const hits = await tools.search({symbol: "Retry"}); return hits.length ? await tools.read(hits[0]) : [];` uses the first tool's result to select the second call. Each child passes through the normal argument validation, gate, middleware and tool events. Its execution's `ParentID` points to the outer call. The model receives one tool message with the script's return value. Child calls resolve to the tool's JSON or text summary and reject on errors. Hosts can register children separately to also expose them directly.
+
+Each script starts in a fresh VM. Defaults are 30 seconds for the script and its calls, 64 calls, a 16 MiB JS heap, 64 MiB WASM memory and a 32 KiB return preview. Oversized results carry `truncated: true`. Use `Limits` for deadline, call count and preview size. Independent reads may use `Promise.all`; the loop's concurrency limit and each tool's concurrency policy apply. Callbacks must honor their context.
+
 ## Core flow
 
 ```text

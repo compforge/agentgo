@@ -118,6 +118,27 @@ type Tool interface {
 	Execute(ctx context.Context, args json.RawMessage) (json.RawMessage, error)
 }
 
+// ToolGroup grants the listed tools to a composite tool's Execute call. Its
+// children need not be exposed as top-level model tools. Groups run exclusively.
+type ToolGroup interface {
+	Tool
+	ChildTools() []Tool
+}
+
+type childCallerKey struct{}
+type childCaller func(context.Context, string, json.RawMessage) (ToolResult, error)
+
+// CallChildTool invokes a ToolGroup child through the active loop. A rejected
+// tool yields an IsError result; missing scope or cancellation returns an error.
+// +spec=Child execution emits normal tool events with ParentID, without appending a child message to model history.
+func CallChildTool(ctx context.Context, name string, args json.RawMessage) (ToolResult, error) {
+	invoke, _ := ctx.Value(childCallerKey{}).(childCaller)
+	if invoke == nil {
+		return ToolResult{}, fmt.Errorf("no active child tool scope")
+	}
+	return invoke(ctx, name, args)
+}
+
 // ToolLabeler is an optional interface for tools to provide a human-readable label.
 type ToolLabeler interface {
 	Label() string

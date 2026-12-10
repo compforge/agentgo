@@ -65,6 +65,10 @@ func main() {
 }
 ```
 
+## Code Mode
+
+通过 `tools/codemode.New(ctx, limits, search, read)` 显式授予子工具，再用 `agentgo.WithTools(code)` 注册。脚本可以先搜索，再根据命中位置读取证据；子调用经过 AgentGo 的校验、权限门、middleware 与并发调度。事件通过 `Execution.ParentID` 关联到外层调用，只有脚本返回值进入下一轮模型对话。参见[接入示例与默认预算](README.md#code-mode)。
+
 ## 核心流程
 
 ```text

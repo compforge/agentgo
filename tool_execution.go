@@ -11,7 +11,7 @@ import (
 // executeToolCalls runs tool calls for one committed assistant turn using the
 // shared concurrency and steering scheduler.
 func executeToolCalls(ctx context.Context, turnIndex int, tools []Tool, calls []ToolCall, config LoopConfig, toolErrors map[string]int, sink eventSink) ([]ToolResult, []AgentMessage) {
-	exec := newTurnToolExecutor(ctx, turnIndex, tools, config, toolErrors, sink)
+	exec := newTurnToolExecutor(ctx, turnIndex, tools, config, &toolFailureCounts{counts: toolErrors}, sink)
 	for _, call := range calls {
 		exec.Add(call)
 	}
@@ -21,13 +21,17 @@ func executeToolCalls(ctx context.Context, turnIndex int, tools []Tool, calls []
 // executeSingleToolCall wraps the complete validation, authorization and
 // execution pipeline. A middleware can return a known ToolResult without
 // invoking next, so replay never reaches gates or external side effects.
-func executeSingleToolCall(ctx context.Context, tools []Tool, execution ToolExecution, config LoopConfig, failCount int, sink eventSink) (result ToolResult) {
+func (e *turnToolExecutor) executeSingleToolCall(ctx context.Context, execution ToolExecution, failCount int) (result ToolResult) {
+	config, sink := e.config, e.sink
+	if execution.ParentID != "" {
+		ctx = context.WithValue(ctx, childCallerKey{}, childCaller(nil))
+	}
 	execution.Artifacts = config.artifacts
 	ctx = ContextWithExecution(ctx, execution.Execution)
 	disposition := ToolShortCircuited
 	var executionErr error
 	call := execution.Call
-	tool := findTool(tools, call.Name)
+	tool := findTool(e.tools, call.Name)
 	label := toolLabel(tool)
 	sink.emit(Event{
 		Type:      EventToolExecStart,
@@ -52,7 +56,7 @@ func executeSingleToolCall(ctx context.Context, tools []Tool, execution ToolExec
 	}()
 	execute := func(ctx context.Context, execution ToolExecution) (ToolResult, error) {
 		disposition = ToolRejected
-		return executeToolCallCore(ctx, tool, execution, config, failCount, label, sink, &disposition), nil
+		return e.executeToolCallCore(ctx, tool, execution, config, failCount, label, sink, &disposition), nil
 	}
 	if len(config.ToolMiddlewares) > 0 {
 		execute = buildToolMiddlewareChain(execute, config.ToolMiddlewares)
@@ -66,7 +70,7 @@ func executeSingleToolCall(ctx context.Context, tools []Tool, execution ToolExec
 
 // executeToolCallCore performs one real tool call without middleware or the
 // start/end lifecycle events owned by executeSingleToolCall.
-func executeToolCallCore(ctx context.Context, tool Tool, execution ToolExecution, config LoopConfig, failCount int, label string, sink eventSink, disposition *ToolDisposition) ToolResult {
+func (e *turnToolExecutor) executeToolCallCore(ctx context.Context, tool Tool, execution ToolExecution, config LoopConfig, failCount int, label string, sink eventSink, disposition *ToolDisposition) ToolResult {
 	call := execution.Call
 	if ctx.Err() != nil {
 		*disposition = ToolSkipped
@@ -180,6 +184,11 @@ func executeToolCallCore(ctx context.Context, tool Tool, execution ToolExecution
 			}
 			sink.emit(Event{Type: EventToolInvokeEnd, Execution: executionRef(execution.Execution), ToolID: call.ID, Tool: call.Name, Err: invokeErr, IsError: result.IsError})
 		}()
+		if group, ok := tool.(ToolGroup); ok {
+			var finish func()
+			progressCtx, finish = e.childContext(progressCtx, execution.Execution, group.ChildTools())
+			defer finish()
+		}
 		// ContentTool returns rich content blocks such as images.
 		if ct, ok := tool.(ContentTool); ok {
 			blocks, output, execErr := executeContentTool(progressCtx, ct, call)
