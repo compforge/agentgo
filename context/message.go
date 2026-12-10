@@ -27,10 +27,6 @@ func (c ContextSummary) GetTimestamp() time.Time { return c.Timestamp }
 func (c ContextSummary) Raw() agentgo.AgentMessage {
 	return c
 }
-func (c ContextSummary) Priority() int { return 0 }
-func (c ContextSummary) Compact(float64) (agentgo.AgentMessage, float64) {
-	return c, 1
-}
 func (c ContextSummary) TextContent() string     { return c.Summary }
 func (c ContextSummary) ThinkingContent() string { return "" }
 func (c ContextSummary) HasToolCalls() bool      { return false }
@@ -67,14 +63,10 @@ func newProjectedMessage(raw agentgo.AgentMessage, current agentgo.AgentMessage)
 func (m projectedMessage) GetRole() agentgo.Role              { return m.current.GetRole() }
 func (m projectedMessage) GetTimestamp() time.Time            { return m.current.GetTimestamp() }
 func (m projectedMessage) Raw() agentgo.AgentMessage          { return m.raw }
-func (m projectedMessage) Priority() int                      { return m.raw.Priority() }
 func (m projectedMessage) TextContent() string                { return m.current.TextContent() }
 func (m projectedMessage) ThinkingContent() string            { return m.current.ThinkingContent() }
 func (m projectedMessage) HasToolCalls() bool                 { return m.current.HasToolCalls() }
 func (m projectedMessage) ToMessage() (agentgo.Message, bool) { return m.current.ToMessage() }
-func (m projectedMessage) Compact(expect float64) (agentgo.AgentMessage, float64) {
-	return m.raw.Compact(expect)
-}
 func (m projectedMessage) ContextItems() []agentgo.ContextItem {
 	provider, ok := m.current.(agentgo.ContextItemProvider)
 	if !ok {

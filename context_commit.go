@@ -40,7 +40,9 @@ func acceptContext(agentCtx *AgentContext, config LoopConfig, result ContextComm
 	if config.artifacts != nil {
 		config.artifacts.replace(staged.artifacts)
 	}
-	config.ContextManager.Sync(agentCtx.Messages)
+	if config.ContextManager != nil {
+		config.ContextManager.Sync(agentCtx.Messages)
+	}
 	if result.Compaction != nil {
 		info := *result.Compaction
 		info.Committed = true

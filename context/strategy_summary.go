@@ -2,6 +2,9 @@ package context
 
 import (
 	"context"
+	"fmt"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/compforge/agentgo"
@@ -29,10 +32,8 @@ type FullSummaryConfig struct {
 	// Custom summary prompts. Empty strings fall back to the built-in defaults
 	// (code-assistant oriented). Set these to override with domain-specific
 	// prompts — e.g., novel-writing prompts that preserve narrative continuity.
-	SystemPrompt        string
-	SummaryPrompt       string
-	UpdateSummaryPrompt string
-	TurnPrefixPrompt    string
+	SystemPrompt  string
+	SummaryPrompt string
 }
 
 // SummaryCompactor rewrites older context into a ContextSummary checkpoint
@@ -43,8 +44,7 @@ type SummaryCompactor struct {
 
 const minSummaryReserveTokens = 1024
 
-// NewSummaryCompactor constructs the terminal summary compactor used when lighter
-// rewrites are insufficient. Model is required for actual summarization.
+// NewSummaryCompactor constructs a synchronous checkpoint policy.
 func NewSummaryCompactor(cfg FullSummaryConfig) *SummaryCompactor {
 	return &SummaryCompactor{cfg: cfg}
 }
@@ -54,20 +54,12 @@ func (s *SummaryCompactor) setContextWindow(window, reserve int) {
 	s.cfg.ReserveTokens = reserve
 }
 
-// keepRecentTokens scales the verbatim tail with the requested output size.
+// keepRecentTokens sizes the verbatim tail from the context window.
 func (s *SummaryCompactor) keepRecentTokens(target int) int {
 	if s.cfg.KeepRecentTokens > 0 {
 		return s.cfg.KeepRecentTokens
 	}
 	return min(maxKeepRecentTokens, max(minKeepRecentTokens, target/4))
-}
-
-func (s *SummaryCompactor) Compact(ctx context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
-	messages := input.Messages
-	if expect >= 1 {
-		return messages, nil
-	}
-	return s.apply(ctx, input, clampRatio(expect))
 }
 
 // SetPostSummaryHooks replaces the hook list used to inject lightweight
@@ -76,98 +68,116 @@ func (s *SummaryCompactor) SetPostSummaryHooks(hooks ...PostSummaryHook) {
 	s.cfg.PostSummaryHooks = hooks
 }
 
-func (s *SummaryCompactor) apply(ctx context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
+// Compact replaces a closed middle range with a synchronous checkpoint.
+func (s *SummaryCompactor) Compact(ctx context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
 	messages := input.Messages
-	if len(messages) == 0 || s.cfg.Model == nil {
-		return messages, nil
+	start, end, split := summaryRange(messages, s.keepRecentTokens(s.cfg.ContextWindow))
+	if end <= start || s.cfg.Model == nil {
+		return nil, nil
 	}
-
-	tokens := EstimateTotal(messages)
-	target := int(float64(tokens) * expect)
-	ctxWindow := s.cfg.ContextWindow
-	if ctxWindow <= 0 {
-		ctxWindow = max(tokens, 2)
-	}
-	reserve := s.cfg.ReserveTokens
-	if reserve <= 0 {
-		reserve = max(1, ctxWindow-target)
-	}
-	if expect == 0 {
-		// A forced compact still needs enough output space for a useful
-		// checkpoint. The resulting ratio may therefore be greater than zero.
-		reserve = minSummaryReserveTokens
-	}
-
-	cfg := summaryRunConfig{
-		Executor: input.ModelExecutor, Artifacts: input.Artifacts,
-		Model:               s.cfg.Model,
-		ContextWindow:       ctxWindow,
-		ReserveTokens:       reserve,
-		KeepRecentTokens:    s.keepRecentTokens(target),
-		SystemPrompt:        s.cfg.SystemPrompt,
-		SummaryPrompt:       s.cfg.SummaryPrompt,
-		UpdateSummaryPrompt: s.cfg.UpdateSummaryPrompt,
-		TurnPrefixPrompt:    s.cfg.TurnPrefixPrompt,
-	}
-	stripImages := true
-	if s.cfg.StripImages != nil {
-		stripImages = *s.cfg.StripImages
-	}
-
-	// Summarize original domain evidence, but keep the already-compacted recent
-	// suffix. Otherwise the terminal stage would undo earlier message/tool
-	// compaction exactly when composing compactors should be most useful.
-	next, info, err := runSummaryCompaction(ctx, cfg, messages, rawSummaryView(messages), stripImages)
+	raw := rawSummaryView(messages[start:end])
+	summary, err := s.summarize(ctx, input, end, raw)
 	if err != nil {
 		return nil, err
 	}
-	if info == nil || !containsContextSummary(next) {
-		return messages, nil
+	read, modified := extractFileOps(raw)
+	checkpoint := ContextSummary{
+		Summary: summary + formatFileOps(read, modified), RawMessages: sourceMessages(raw),
+		ReadFiles: read, ModifiedFiles: modified, Compacted: end - start, Kept: len(messages) - end,
+		SplitTurn: split, Timestamp: time.Now(), TokensBefore: EstimateTotal(messages),
 	}
-
-	next, err = s.applyHooks(ctx, next, *info)
-	if err != nil {
-		return nil, err
+	info := SummaryInfo{
+		TokensBefore: checkpoint.TokensBefore, CompactedCount: checkpoint.Compacted, KeptCount: checkpoint.Kept,
+		ReadFiles: read, ModifiedFiles: modified, SummaryLen: len([]rune(summary)), MessagesBefore: len(messages), IsSplitTurn: split,
 	}
-
-	info.TokensAfter = EstimateTotal(next)
-	if info.Duration == 0 {
-		info.Duration = time.Millisecond
-	}
-
-	return next, nil
-}
-
-func (s *SummaryCompactor) applyHooks(ctx context.Context, msgs []agentgo.AgentMessage, info SummaryInfo) ([]agentgo.AgentMessage, error) {
-	if len(s.cfg.PostSummaryHooks) == 0 || len(msgs) == 0 {
-		return msgs, nil
-	}
-	kept := append([]agentgo.AgentMessage(nil), msgs[1:]...)
-	var injected []agentgo.AgentMessage
-	var err error
+	next := []agentgo.AgentMessage{checkpoint}
 	for _, hook := range s.cfg.PostSummaryHooks {
-		var extra []agentgo.AgentMessage
-		extra, err = hook(ctx, info, kept)
+		extra, err := hook(ctx, info, copyMessages(messages[end:]))
 		if err != nil {
 			return nil, err
 		}
-		injected = append(injected, extra...)
+		next = append(next, extra...)
 	}
-	if len(injected) == 0 {
-		return msgs, nil
-	}
-	out := make([]agentgo.AgentMessage, 0, len(msgs)+len(injected))
-	out = append(out, msgs[0])
-	out = append(out, injected...)
-	out = append(out, msgs[1:]...)
-	return out, nil
+	return &agentgo.HistoryReplacement{Start: start, End: end, Messages: next, Summarized: true}, nil
 }
 
-func containsContextSummary(msgs []agentgo.AgentMessage) bool {
-	for _, msg := range msgs {
-		if _, ok := msg.(ContextSummary); ok {
-			return true
+func (s *SummaryCompactor) summarize(ctx context.Context, input agentgo.CompactInput, end int, raw []agentgo.AgentMessage) (string, error) {
+	reserve := s.cfg.ReserveTokens
+	if reserve <= 0 {
+		reserve = minSummaryReserveTokens
+	}
+	if s.cfg.ContextWindow > 0 {
+		reserve = min(reserve, max(1, s.cfg.ContextWindow/2))
+	}
+	maxOutput := max(1, reserve*4/5)
+	prompts := summaryPrompts{System: s.cfg.SystemPrompt, Summary: s.cfg.SummaryPrompt}
+	execution := summaryExecution(ctx, "summary-history")
+	if input.BuildRequest != nil {
+		req, err := input.BuildRequest(ctx, input.Messages[:end])
+		if err != nil {
+			return "", err
+		}
+		// A projection can omit evidence or leave only a reference. Reuse the
+		// prefix only when its suffix still contains the complete source interval.
+		if hasSourceSuffix(req.Messages, raw, s.cfg.StripImages == nil || *s.cfg.StripImages) {
+			instruction := fmt.Sprintf("%s\nSummarize only the last %d history messages. %s", prompts.system(), len(agentgo.ToMessages(raw)), prompts.summary())
+			req.Messages = append(req.Messages, agentgo.UserMsg(instruction))
+			var config agentgo.CallConfig
+			if req.Config != nil {
+				config = *req.Config
+			}
+			config.MaxTokens = maxOutput
+			config.ThinkingLevel = agentgo.ThinkingOff
+			req.Config = &config
+			result, err := input.ModelExecutor.Call(ctx, s.cfg.Model, agentgo.ModelExecution{Execution: execution, Artifacts: input.Artifacts, Request: req})
+			if err != nil && !agentgo.IsContextOverflow(err) {
+				return "", err
+			}
+			if err == nil && !result.Message.HasToolCalls() && result.Message.StopReason != agentgo.StopReasonLength {
+				if summary := strings.TrimSpace(extractTaggedBlock(result.Message.TextContent(), "summary")); summary != "" {
+					return summary, nil
+				}
+			}
+			execution.ID += "/transcript"
 		}
 	}
-	return false
+	if s.cfg.StripImages == nil || *s.cfg.StripImages {
+		raw = stripImageBlocks(raw)
+	}
+	transcript := serializeConversation(raw)
+	if transcript == "" {
+		return "", fmt.Errorf("no conversation content to summarize")
+	}
+	config := agentgo.ResolveCallConfig([]agentgo.CallOption{agentgo.WithMaxTokens(maxOutput), agentgo.WithThinking(agentgo.ThinkingOff)})
+	req := agentgo.LLMRequest{Messages: []agentgo.Message{agentgo.SystemMsg(prompts.system()), agentgo.UserMsg("<conversation>\n" + transcript + "\n</conversation>\n" + prompts.summary())}, Config: &config}
+	result, err := input.ModelExecutor.Call(ctx, s.cfg.Model, agentgo.ModelExecution{Execution: execution, Artifacts: input.Artifacts, Request: req})
+	if err != nil {
+		return "", fmt.Errorf("summarize transcript: %w", err)
+	}
+	summary := extractStoredSummary(result.Message.TextContent())
+	if result.Message.HasToolCalls() || result.Message.StopReason == agentgo.StopReasonLength || summary == "" {
+		return "", fmt.Errorf("summary model returned an incomplete checkpoint")
+	}
+	return summary, nil
+}
+
+func hasSourceSuffix(request []agentgo.Message, raw []agentgo.AgentMessage, stripImages bool) bool {
+	source := agentgo.ToMessages(raw)
+	if len(source) == 0 || len(request) < len(source) {
+		return false
+	}
+	tail := request[len(request)-len(source):]
+	for i, m := range source {
+		if tail[i].Role != m.Role || !reflect.DeepEqual(tail[i].Content, m.Content) || !reflect.DeepEqual(tail[i].Metadata["tool_call_id"], m.Metadata["tool_call_id"]) {
+			return false
+		}
+		if stripImages {
+			for _, block := range m.Content {
+				if block.Type == agentgo.ContentImage {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

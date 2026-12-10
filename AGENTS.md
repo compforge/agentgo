@@ -32,7 +32,7 @@ agentgo/
 1. **Message-native 边界不可反转**：Loop、Context、Event 和持久化使用 `AgentMessage`；
    `ToMessage` 是唯一模型协议转换边界，compaction 必须保留 `Raw`。
 2. **Kernel 记录事实，不解释业务**：Artifact 与 AgentMessage 并列，ArtifactManager 由运行时创建并通过扩展点参数提供；
-   业务通过 Run / Turn Hook、Middleware 和 Transformer 决定提取、消息关联与呈现策略；
+   业务通过 Run / Turn Hook、Middleware 和 Project 决定提取、消息关联与呈现策略；
    材料值可承载产物及应用自定义数据，进入 AgentState / Snapshot；压缩可显式维护材料。
    ContextItem / ContextDemand 共享身份协议，但 kind、representation、
    signal、提取器和评分含义归应用；权限、终止和 Context 策略均通过扩展点注入。
@@ -42,7 +42,7 @@ agentgo/
    middleware 后发布脱敏快照。失败响应与 usage 保留为诊断事实，不进入消息历史或工具执行。
 4. **Context 投影与提交分离**：单次模型调用的 transient projection 不应悄悄覆盖运行基线；只有显式
    commit/recovery 契约可以替换历史；压缩候选的消息和材料一起接受后才报告已提交事实。
-   Transformer 在最终模型请求前执行一次，可扩大、缩小或调整消息，与压缩预算无关。
+   Project 是可选的只读请求投影。按完整请求估算阈值，提交压缩或接收 steering 后重建视图。
 5. **公开 API 保持克制**：新增接口前先确认是否能作为现有 AgentMessage、Event、Tool 或 Context
    可选能力表达；Go 改动提交前运行 `go test ./...` 与 `go build ./...`。
 6. **编码机制不绑定存储或传输策略**：`codec` 提供通用 tagged value、类型注册和编解码机制；

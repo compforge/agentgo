@@ -88,7 +88,7 @@ Each script starts in a fresh VM. Defaults are 30 seconds for the script and its
 ```text
 AgentMessage
     ─Compact + accept─▶ baseline AgentMessage
-    ─Transformer─▶ request AgentMessage
+    ─Project─▶ request AgentMessage
     ─ToMessage─▶ model Message
     ─Model / Tool─▶ Event stream
     ─commit─▶ AgentMessage history
@@ -96,7 +96,7 @@ AgentMessage
 
 `Artifact` represents application-owned material independently of the transcript. Implement its `ID()` and `Kind()` methods with your own payload type, then use the runtime-provided `Artifacts` capability to add, get, list, replace, or delete values. IDs are unique within a manager; kinds and content remain application-defined.
 
-Callers still supply messages. AgentGo creates and owns the manager. A `WithBeforeRun` hook can extract initial artifacts through `run.Artifacts`; turn hooks and model/tool middleware receive the same capability. A `context.Transformer` receives `TransformContext{Messages, Artifacts}` to choose how material enters each request—for example, one expansion with references at later occurrences. AgentGo supplies the mechanism; extraction, message associations, rendering, and persistence timing belong to the application. Material survives consecutive runs and message compaction; `AgentState.Artifacts` carries its values through snapshots and codec-based restoration. The [offline artifact example](examples/artifacts) demonstrates the complete flow without an API key:
+Callers still supply messages. AgentGo creates and owns the manager. A `WithBeforeRun` hook can extract initial artifacts through `run.Artifacts`; turn hooks and model/tool middleware receive the same capability. A `agentgo.ProjectFunc` receives `ProjectInput{Messages, Artifacts}` to choose how material enters each request—for example, one expansion with references at later occurrences. AgentGo supplies the mechanism; extraction, message associations, rendering, and persistence timing belong to the application. Material survives consecutive runs and message compaction; `AgentState.Artifacts` carries its values through snapshots and codec-based restoration. The [offline artifact example](examples/artifacts) demonstrates the complete flow without an API key:
 
 ```bash
 go run ./examples/artifacts
@@ -106,7 +106,9 @@ go run ./examples/artifacts
 
 `AgentState` is the Loop-owned execution state. A stateful `Agent` exposes `AgentSnapshot`, which adds steering and follow-up input already accepted by the Agent but not yet handed to the Loop. Both are codec-aware without being tied to storage or transport. `agentgo.NewCodec` registers AgentGo's built-in state types; applications register their own concrete `AgentMessage` and `Artifact` types with one stable type ID. Fields opt in through `codec` tags, while custom handlers cover special wire representations. Hosts can use the same encoded snapshot for persistence, process handoff, or future RPC protocols.
 
-When using `agentgo/context` compaction, add `context.CodecOptions()` to the codec configuration to preserve compacted views, Raw, and invalidated usage. Both Compactor and Transformer receive messages and artifacts: compaction maintains the baseline; transformation builds each request view independently of budget.
+Pass `agentgo.WithCompactor(compactAt, context.NewSummaryCompactor(cfg))` to compact a middle range when the assembled request reaches the input-token threshold. System messages and tool schemas count toward the budget. An optional `WithProject` derives the request view. The loop reuses that view below threshold and rebuilds after a committed rewrite or late steering.
+
+When using `agentgo/context` compaction, add `context.CodecOptions()` to the codec configuration to preserve compacted views, Raw, and invalidated usage. Both Compactor and Project receive messages and artifacts: compaction maintains the baseline; transformation builds each request view independently of budget.
 
 ```go
 stateCodec, _ := agentgo.NewCodec(
@@ -159,7 +161,7 @@ Standalone calls use `ModelExecutor.Call` to share middleware, final request sna
 | Application material | `Artifact` / `ArtifactManager` |
 | Tool capability | `Tool` and optional tool interfaces |
 | Tool authorization | `ToolGate` |
-| Context projection and recovery | `ContextManager` |
+| Request projection and threshold compaction | `WithProject` / `WithCompactor` |
 | Compaction policy | `context.Compactor` |
 | Stateful Agent restoration and finalization | `AgentSnapshot` / `WithSnapshotLoader` / `WithBeforeRun` / `WithAfterRun` |
 | Turn preparation and state observation | `WithBeforeTurn` / `WithAfterTurn` |

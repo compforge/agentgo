@@ -103,7 +103,7 @@ func callLLMWithRetry(ctx context.Context, agentCtx *AgentContext, config LoopCo
 // is returned.
 func recoverOverflow(ctx context.Context, agentCtx *AgentContext, config LoopConfig, turnIndex, attempt int, sink eventSink, originalErr error, steer func() ([]AgentMessage, error)) (Message, llmCallInfo, error) {
 	failedExecution := newModelExecution(turnIndex, attempt-1).Execution
-	if config.ContextManager == nil {
+	if config.ContextManager == nil && config.Compactor == nil {
 		return Message{}, llmCallInfo{Execution: failedExecution}, &ContextOverflowError{Cause: fmt.Errorf("no compaction configured: %w", originalErr)}
 	}
 
@@ -120,7 +120,7 @@ func recoverOverflow(ctx context.Context, agentCtx *AgentContext, config LoopCon
 	compactExecution := newCompactExecution(turnIndex, CompactReasonOverflow, 1)
 	recoveryCtx := ContextWithExecution(ctx, compactExecution)
 	staged := stageArtifacts(config.artifacts)
-	recovery, err := recoverContext(recoveryCtx, config.ContextManager, compactExecution, TransformContext{ModelExecutor: config.ModelExecutor, Messages: copyMessages(agentCtx.Messages), Artifacts: staged}, originalErr, sink)
+	recovery, err := recoverContext(recoveryCtx, config, compactExecution, compactionInput(agentCtx, config, staged, sink), originalErr, sink)
 	if err != nil {
 		return Message{}, llmCallInfo{Execution: failedExecution}, &ContextOverflowError{Cause: fmt.Errorf("compaction failed: %w", err)}
 	}
@@ -169,113 +169,68 @@ func callLLMView(ctx context.Context, agentCtx *AgentContext, config LoopConfig,
 		execution.ParentID = parent.ID
 	}
 	info := llmCallInfo{Execution: execution.Execution}
-	messages := agentCtx.Messages
-
-	// Compact once per logical call. Ordinary retries reuse accepted state;
-	// overflow recovery has already run its own bounded compaction attempt.
-	if config.ContextManager != nil && attempt == 1 {
-		compactExecution := newCompactExecution(turnIndex, CompactReasonThreshold, 1)
-		compactCtx := ContextWithExecution(ctx, compactExecution)
-		staged := stageArtifacts(config.artifacts)
-		compacted, err := compactContext(compactCtx, config.ContextManager, compactExecution, TransformContext{ModelExecutor: config.ModelExecutor, Messages: copyMessages(messages), Artifacts: staged}, sink)
-		if err != nil {
-			return Message{}, info, &contextPreparationError{cause: err}
-		}
-		if err := acceptContext(agentCtx, config, compacted, staged, compactExecution, sink); err != nil {
-			return Message{}, info, err
-		}
-	}
-	messages = copyMessages(agentCtx.Messages)
+	messages := copyMessages(agentCtx.Messages)
 	if retryView != nil {
 		messages = copyMessages(retryView)
 	}
-	// Drain input arriving during compaction before the single final transform.
-	if steer != nil {
+	prepare := func(messages []AgentMessage) ([]AgentMessage, LLMRequest, error) {
+		return prepareModelRequest(ctx, agentCtx, config, execution.Execution, messages, sink)
+	}
+	// Recovery may have queued steering before this retry starts.
+	if attempt > 1 && steer != nil {
 		pending, err := steer()
 		if err != nil {
 			return Message{}, info, &steeringCommitError{cause: err}
 		}
-		if retryView != nil {
-			messages = append(messages, pending...)
-		} else {
-			messages = copyMessages(agentCtx.Messages)
+		messages = append(messages, pending...)
+	}
+	view, request, err := prepare(messages)
+	if err != nil {
+		return Message{}, info, &contextPreparationError{cause: err}
+	}
+	changed := false
+	if attempt == 1 && (config.Compactor != nil && config.CompactAt > 0 || config.Compactor == nil && config.ContextManager != nil) {
+		tokens, err := EstimateRequestTokens(request)
+		if err != nil {
+			return Message{}, info, &contextPreparationError{cause: err}
+		}
+		if config.Compactor == nil || (config.CompactAt > 0 && tokens >= config.CompactAt) {
+			coordinate := newCompactExecution(turnIndex, CompactReasonThreshold, 1)
+			staged := stageArtifacts(config.artifacts)
+			input := compactionInput(agentCtx, config, staged, sink)
+			input.RequestTokens = &tokens
+			result, err := compactContext(ContextWithExecution(ctx, coordinate), config, coordinate, input, sink)
+			if err != nil {
+				return Message{}, info, &contextPreparationError{cause: err}
+			}
+			changed = result.Changed || staged.changed
+			if err := acceptContext(agentCtx, config, result, staged, coordinate, sink); err != nil {
+				return Message{}, info, err
+			}
+			if changed {
+				messages = copyMessages(agentCtx.Messages)
+			}
 		}
 	}
-	if config.ContextManager != nil {
-		var err error
-		messages, err = transformContextView(ctx, config.ContextManager, execution.Execution, TransformContext{ModelExecutor: config.ModelExecutor, Messages: messages, Artifacts: config.artifacts}, sink)
+	// Queue entries arriving during compaction belong to the outgoing request.
+	if attempt == 1 && steer != nil {
+		pending, err := steer()
+		if err != nil {
+			return Message{}, info, &steeringCommitError{cause: err}
+		}
+		if len(pending) > 0 {
+			messages = append(messages, pending...)
+			changed = true
+		}
+	}
+	if changed {
+		view, request, err = prepare(messages)
 		if err != nil {
 			return Message{}, info, &contextPreparationError{cause: err}
 		}
 	}
-
-	sink.emit(Event{Type: EventContextProjected, Execution: executionRef(execution.Execution), ContextItems: CollectContextItems(messages)})
-
-	// Stage 2: AgentMessage[] → Message[] + repair tool-call / tool-result
-	// pairing for provider compatibility.
-	llmMessages := RepairMessageSequence(ToMessages(messages))
-
-	// Build tool specs
-	toolSpecs := buildToolSpecs(agentCtx.Tools)
-
-	// Prepend the static system prompt as first message(s). Keeping it at the
-	// head and byte-stable across turns lets providers with prefix-based
-	// caching (OpenAI) serve it from cache.
-	var prefix []Message
-	if len(agentCtx.SystemBlocks) > 0 {
-		for _, b := range agentCtx.SystemBlocks {
-			m := SystemMsg(b.Text)
-			if b.CacheControl != "" {
-				m.Metadata = map[string]any{"cache_control": b.CacheControl}
-			}
-			prefix = append(prefix, m)
-		}
-	} else if agentCtx.SystemPrompt != "" {
-		m := SystemMsg(agentCtx.SystemPrompt)
-		if config.CacheLastMessage != "" {
-			// Cache floor: pin the static system prompt with its own
-			// breakpoint so a fresh session — or a turn whose tail entry was
-			// evicted — still reads the system+tools prefix from cache.
-			// SystemBlocks users control placement explicitly and are left
-			// untouched.
-			m.Metadata = map[string]any{"cache_control": config.CacheLastMessage}
-		}
-		prefix = append(prefix, m)
-	}
-	if len(prefix) > 0 {
-		llmMessages = append(prefix, llmMessages...)
-	}
-
-	// Place a single cache write breakpoint on the last non-system message when
-	// the application has opted into explicit cache orchestration. The helper
-	// scans from the tail and skips system reminders, so the breakpoint lands
-	// on the freshest user input / tool_result / assistant turn — whichever is
-	// last in this request. Inside a tool loop this means each LLM call writes
-	// an entry covering the latest tool_use+tool_result, so the next call in
-	// the loop reads them from cache instead of re-uploading.
-	if config.CacheLastMessage != "" {
-		llmMessages = markLastMessageForCache(llmMessages, config.CacheLastMessage)
-	}
-
-	// Build per-call options
-	var callOpts []CallOption
-
-	// Thinking level. Forward any explicit level, including ThinkingOff — the
-	// litellm adapter translates "off" into an explicit disabled-thinking request
-	// so models that think by default can actually be turned off. Empty means
-	// "unset": leave it to the provider/model default.
-	if config.ThinkingLevel != "" {
-		callOpts = append(callOpts, WithThinking(config.ThinkingLevel))
-	}
-
-	// Prompt-cache routing identity — forwarded per call so the adapter can
-	// gate it on provider capability.
-	if config.PromptCacheKey != "" {
-		callOpts = append(callOpts, WithCallPromptCacheKey(config.PromptCacheKey))
-	}
-
-	callConfig := ResolveCallConfig(callOpts)
-	execution.Request = LLMRequest{Messages: llmMessages, Tools: toolSpecs, Config: &callConfig}
+	sink.emit(Event{Type: EventContextProjected, Execution: executionRef(execution.Execution), ContextItems: CollectContextItems(view)})
+	execution.Request = request
 	execution.Artifacts = config.artifacts
 	// Only the conversation call projects stream facts into live message events.
 	started := false
@@ -368,5 +323,93 @@ func emitConversationProgress(event StreamEvent, execution Execution, sink event
 			kind = DeltaToolCall
 		}
 		sink.emit(Event{Type: EventMessageUpdate, Execution: executionRef(execution), Message: event.Message, Delta: event.Delta, DeltaKind: kind, ToolID: event.ToolID})
+	}
+}
+
+func prepareModelRequest(ctx context.Context, conversation *AgentContext, config LoopConfig, coordinate Execution, messages []AgentMessage, sink eventSink) ([]AgentMessage, LLMRequest, error) {
+	if config.Project != nil {
+		projected, err := projectContextView(ctx, config.Project, coordinate, ProjectInput{Messages: copyMessages(messages), Artifacts: readOnlyArtifacts{config.artifacts}}, sink)
+		if err != nil {
+			return nil, LLMRequest{}, err
+		}
+		messages = projected
+	}
+	return messages, buildModelRequest(conversation, config, messages), nil
+}
+
+func buildModelRequest(agentCtx *AgentContext, config LoopConfig, messages []AgentMessage) LLMRequest {
+	// Stage 2: AgentMessage[] → Message[] + repair tool-call / tool-result
+	// pairing for provider compatibility.
+	llmMessages := RepairMessageSequence(ToMessages(messages))
+
+	// Build tool specs
+	toolSpecs := buildToolSpecs(agentCtx.Tools)
+
+	// Prepend the static system prompt as first message(s). Keeping it at the
+	// head and byte-stable across turns lets providers with prefix-based
+	// caching (OpenAI) serve it from cache.
+	var prefix []Message
+	if len(agentCtx.SystemBlocks) > 0 {
+		for _, b := range agentCtx.SystemBlocks {
+			m := SystemMsg(b.Text)
+			if b.CacheControl != "" {
+				m.Metadata = map[string]any{"cache_control": b.CacheControl}
+			}
+			prefix = append(prefix, m)
+		}
+	} else if agentCtx.SystemPrompt != "" {
+		m := SystemMsg(agentCtx.SystemPrompt)
+		if config.CacheLastMessage != "" {
+			// Cache floor: pin the static system prompt with its own
+			// breakpoint so a fresh session — or a turn whose tail entry was
+			// evicted — still reads the system+tools prefix from cache.
+			// SystemBlocks users control placement explicitly and are left
+			// untouched.
+			m.Metadata = map[string]any{"cache_control": config.CacheLastMessage}
+		}
+		prefix = append(prefix, m)
+	}
+	if len(prefix) > 0 {
+		llmMessages = append(prefix, llmMessages...)
+	}
+
+	// Place a single cache write breakpoint on the last non-system message when
+	// the application has opted into explicit cache orchestration. The helper
+	// scans from the tail and skips system reminders, so the breakpoint lands
+	// on the freshest user input / tool_result / assistant turn — whichever is
+	// last in this request. Inside a tool loop this means each LLM call writes
+	// an entry covering the latest tool_use+tool_result, so the next call in
+	// the loop reads them from cache instead of re-uploading.
+	if config.CacheLastMessage != "" {
+		llmMessages = markLastMessageForCache(llmMessages, config.CacheLastMessage)
+	}
+
+	// Build per-call options
+	var callOpts []CallOption
+
+	// Thinking level. Forward any explicit level, including ThinkingOff — the
+	// litellm adapter translates "off" into an explicit disabled-thinking request
+	// so models that think by default can actually be turned off. Empty means
+	// "unset": leave it to the provider/model default.
+	if config.ThinkingLevel != "" {
+		callOpts = append(callOpts, WithThinking(config.ThinkingLevel))
+	}
+
+	// Prompt-cache routing identity — forwarded per call so the adapter can
+	// gate it on provider capability.
+	if config.PromptCacheKey != "" {
+		callOpts = append(callOpts, WithCallPromptCacheKey(config.PromptCacheKey))
+	}
+
+	callConfig := ResolveCallConfig(callOpts)
+	return LLMRequest{Messages: llmMessages, Tools: toolSpecs, Config: &callConfig}
+}
+func compactionInput(conversation *AgentContext, config LoopConfig, staged *memoryArtifactManager, sink eventSink) CompactInput {
+	return CompactInput{Messages: copyMessages(conversation.Messages), Artifacts: staged, ModelExecutor: config.ModelExecutor,
+		BuildRequest: func(ctx context.Context, prefix []AgentMessage) (LLMRequest, error) {
+			e, _ := ExecutionFromContext(ctx)
+			_, req, err := prepareModelRequest(ctx, conversation, config, e, prefix, sink)
+			return req, err
+		},
 	}
 }

@@ -21,6 +21,9 @@ type Agent struct {
 	maxToolErrors        int
 	thinkingLevel        ThinkingLevel
 	contextManager       ContextManager
+	project              ProjectFunc
+	compactAt            int
+	compactor            Compactor
 	contextWindow        int
 	contextEstimateFn    ContextEstimateFn
 	toolResultFactory    func(ToolCall, ToolResult) AgentMessage
@@ -659,13 +662,12 @@ func (a *Agent) BuildLLMMessages() ([]Message, error) {
 	msgs := copyMessages(a.messages)
 	blocks := a.systemBlocks
 	sp := a.systemPrompt
-	mgr := a.contextManager
+	project := a.project
 	artifacts := a.artifacts
-	executor := a.modelExecutor
 	a.mu.Unlock()
 
-	if mgr != nil {
-		view, err := mgr.Transform(context.Background(), TransformContext{Messages: msgs, Artifacts: artifacts, ModelExecutor: executor})
+	if project != nil {
+		view, err := project(context.Background(), ProjectInput{Messages: msgs, Artifacts: readOnlyArtifacts{artifacts}})
 		if err != nil {
 			return nil, err
 		}

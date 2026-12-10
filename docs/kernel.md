@@ -24,7 +24,7 @@ Agent Loop 会接收文件、工具结果等材料，并在运行中产生和更
 
 `ArtifactManager` 提供 CRUD，保证一个 Manager 内 ID 唯一。ID 与 Kind 的含义、材料内容及消息关联
 归业务所有。AgentGo 创建并持有 Manager，通过各扩展点的 `Artifacts` 字段提供能力。扩展实现使用
-本次调用提供的能力，不自行创建或缓存 Manager，因此同一个 Transformer 可以复用于不同 Agent。
+本次调用提供的能力，不自行创建或缓存 Manager，因此同一个 Project 可以复用于不同 Agent。
 内存实现支持并发访问；业务对象不深拷贝，共享内容应通过替换或由应用同步更新。
 
 同一 Agent 的连续 Run 共用材料；turn 推进、重试、消息替换和 compaction 不会隐式删除材料。
@@ -43,16 +43,16 @@ Snapshot 替换同时替换消息与材料。宿主决定存储位置及持久�
 裸 AgentLoop 调用方可通过 InitialState 提供材料值，或在 BeforeTurn 等扩展点登记初始消息中的材料。
 
 Run / Turn Hook、Model / Tool Middleware 通过具名的 `Artifacts` 字段访问所属运行时的能力。
-ContextManager 的转换、压缩和恢复入口统一接收 `TransformContext`，将材料能力传至 Transformer 和 Compactor；
+Project 接收只读的 `ProjectInput`。Compactor 接收 `CompactInput`，其中包括已接受的历史和独立的材料准备态。
 标准 context.Context 保留取消、超时与内部调用链传播职责，业务无需通过隐式 key 查找 Manager。
 
-业务 Transformer 结合输入消息和 ArtifactManager 构造请求视图。登记信息使业务能够实现内容去重、
+业务 Project 结合输入消息和 ArtifactManager 构造请求视图。登记信息使业务能够实现内容去重、
 引用、摘要等策略；AgentGo 不替业务决定哪些材料应该进入 prompt。供本次转换使用的材料必须在
-Transformer 执行前登记，位于转换之后的 ModelMiddleware 更新只能影响后续转换。
+Project 执行前登记，位于转换之后的 ModelMiddleware 更新只能影响后续转换。
 
 材料库存与模型可见内容是不同事实：删除材料不会删除历史消息，更新材料也不会改写过去的模型请求。
 去重等覆盖状态应根据每次请求的实际消息重新计算，避免 compaction 删除早先的内容后只剩悬空引用。
-Transformer 基于完整消息与材料状态构造确定的请求视图，并保留 Raw 和工具调用配对。
+Project 基于完整消息与材料状态构造确定的请求视图，并保留 Raw 和工具调用配对。
 `ContextItem` 则继续描述实际投影出的信息，由业务决定是否将 Artifact 映射为该观测协议。
 
 ## 可编码状态与执行边界
@@ -106,7 +106,7 @@ Middleware 按注册顺序由外向内执行，可修改请求、派生 context 
 Loop、summary 和独立模型工作统一通过显式 `ModelExecutor.Call` 执行，底层消费 `GenerateStream`，
 返回最终结果并发布 `model_stream` 增量事实。只有对话调用将进度投影为 `message_start` / `message_update`；
 summary 和工具内部模型输出不进入对话消息流。`WithModelExecutor` 或 `LoopConfig.ModelExecutor` 注入执行器，
-`TransformContext.ModelExecutor` 传给 ContextManager；工具通过构造参数或闭包持有执行器。
+`CompactInput.ModelExecutor` 传给 ContextManager；工具通过构造参数或闭包持有执行器。
 Middleware 与 observer 属于执行器配置，不从 context 查找。context 仅携带取消、父执行坐标及内部 run 事件出口；
 缺省 `ParentID` 从父执行继承。宿主提供 Execution ID 与 Attempt，无须创建 Loop 或手工构造生命周期事件。
 直接调用 `ChatModel.Generate` / `GenerateStream` 是 provider 协议入口，不受执行管线管理。
@@ -120,7 +120,7 @@ Middleware 与 observer 属于执行器配置，不从 context 查找。context 
 | `model_exec_start` / `model_exec_end` | 每次模型执行尝试，包含 Middleware 及其路由尝试；重试保持逻辑 ID，递增 Attempt。内部 summary 和工具中的模型调用也使用此路径。 |
 | `tool_queued` → `tool_exec_start` / `tool_exec_end` | 区分调度等待与执行管线。执行管线包含 Middleware、参数校验、预览和授权；结束时的 `Disposition` 区分实际调用、前置拒绝、Middleware 短路和跳过。 |
 | `tool_invoke_start` / `tool_invoke_end` | 仅覆盖 `Tool.Execute` / `ExecuteContent`，起始事件携带授权后实参。拒绝、短路和跳过不产生调用事件。 |
-| `context_prepare_start` / `context_prepare_end` | 覆盖 `ContextManager.Compact`、`Transform` 或 `RecoverOverflow`，包括不压缩、失败的情况；`ContextOperation` 区分方法。结束表示方法返回，后续提交成功与否仍由提交路径负责。 |
+| `context_prepare_start` / `context_prepare_end` | 覆盖 `ContextManager.Compact`、`Project` 或 `RecoverOverflow`，包括不压缩、失败的情况；`ContextOperation` 区分方法。结束表示方法返回，后续提交成功与否仍由提交路径负责。 |
 | `retry` 与 `retry_wait_start` / `retry_wait_end` | 前者报告重试计划；后者记录实际退避等待，包括取消提前结束。overflow recovery 本身不退避，不产生等待事件。 |
 
 `AfterTurn` 是提交边界回调，不是 finally；它失败时已提交的 turn 仍有效，Run 随后报告错误。
@@ -209,7 +209,7 @@ ContextKey(kind, identity)
 - Context 中存在但没有后续 Demand 的 Item 不能在单条轨迹中直接判为浪费，因为它可能已经避免了一次
   工具调用；这类收益需要通过固定语料或 A/B 对照判断。
 
-在每次模型调用前，Loop 对 ContextManager 最终投影出的 `AgentMessage` 收集 Item，并发出
+在每次模型调用前，Loop 对 请求最终采用的 `AgentMessage` 收集 Item，并发出
 `context_projected` 事件。因此轨迹记录的是模型**实际看到的 Context 表示**，而不是压缩前的原始输入。
 
 ## 轨迹反馈流程
@@ -265,20 +265,18 @@ AgentGo 可以逐步增加支持轨迹分析的稳定事件和协议，但不吸
 
 ## 请求视图转换与基线压缩
 
-Loop 持续维护已接受的 messages 与 artifacts。每个逻辑模型调用先按基线触发压缩，接受压缩结果，
-再接收压缩期间到达的 steering 输入，最后执行一次 Transformer 并经 ToMessage 构造模型请求。
-Transformer 拥有全局视角，可以扩大、缩小、重排或更新消息；它不承担预算判断，返回值只用于本次请求。
-ToMessage 保持无参、无副作用；具体文件范围、版本与检索去重策略归应用。
+每个逻辑模型调用先运行可选的 `Project`，构造含 system blocks、工具 schema 和消息的请求。Loop 用这个请求的输入 token 估算值判断 `CompactAt`。低于阈值直接发送已构造的请求。接受压缩候选或收到新的 steering 后重新构造。Project 应当无副作用，同一输入可重复计算。`context_projected` 描述交给模型执行器的视图，middleware 之后的实际请求以 `model_request` 为准。
 
-Compact 负责维护长期基线。Compactor 同时接收消息和材料能力，可生成摘要、将长内容转存到宿主文件、
-登记材料并用引用替换历史。默认引擎根据基线估算和阈值决定是否调用压缩策略，Chain 各阶段共享同一份
-材料准备态。Loop 将候选消息与完整材料集合交给 CommitContext，接受成功后统一发布；失败丢弃候选。
+`WithCompactor(at, policy)` 配置阈值和策略。策略返回原始历史的半开区间 `[Start, End)` 与替换消息，nil 表示没有适合的区间。Loop 校验 tool call 和 result 配对，并将消息与材料作为一次提交。阈值为零时仍可在 provider overflow 后尝试一次恢复。宿主可以传 `CompactReasonManual` 显式调用策略，并在自己的提交边界接受候选。
+
+默认摘要按 token 为近期消息留出空间，切点落在单条长任务内时保留任务原文和完整工具组。已有 checkpoint 与固定 system 前缀保持稳定。生成新 checkpoint 可以复用主请求的 system、tools 和历史前缀。投影省略了源内容，或者共享前缀请求 overflow、返回工具调用或缺少完整摘要时，使用选中区间的原始材料生成独立摘要。生成失败则保留已接受的历史。
+
 成功的材料 CRUD 即使没有改写消息，也需要接受；未发生材料 CRUD 且消息未改写则不提交。
 材料对象仍共享，准备态只隔离 CRUD，应通过替换值更新内容。宿主文件的失败清理由宿主负责。
 直接调用 ContextEngine 的宿主自行负责准备态和接受边界，并在接受后调用 Sync。
 
 ContextEngine 的压缩回调报告候选，Committed 为 false；Loop 只在接受后发布已提交的 context_compacted。
-Sync 记录已接受的基线；Transform 和候选准备只改变视图观察，异步事件消费不反向更新引擎基线。
+Sync 记录已接受的基线；预算投影不发布可见性事件，异步事件消费不反向更新引擎基线。
 普通模型重试使用已接受的基线重新转换请求，不重复压缩。provider overflow 单独触发一次恢复并重试，
 提交型恢复更新基线，非提交型恢复只提供重试视图；同一逻辑调用保持 Execution ID，Attempt 递增。
 摘要内部模型调用经过显式 ModelExecutor.Call 和模型 Middleware，使用同一材料准备态，不递归进入会话准备流程。

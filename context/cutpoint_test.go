@@ -60,21 +60,26 @@ func TestSummaryCompactsToolOnlyHistoryAndPreservesRecentPairs(t *testing.T) {
 		calls++
 		return &agentgo.LLMResponse{Message: agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.TextBlock("<summary>task and A reviewed</summary>")}}}, nil
 	}}
-	next, info, err := runSummaryCompaction(t.Context(), summaryRunConfig{Model: model, ContextWindow: 2000, ReserveTokens: 200, KeepRecentTokens: 150}, msgs, msgs, true)
+	policy := NewSummaryCompactor(FullSummaryConfig{Model: model, ContextWindow: 2000, ReserveTokens: 200, KeepRecentTokens: 150})
+	change, err := policy.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold)
+	if err != nil || change == nil || change.Start != 1 || change.End != 3 || calls != 1 {
+		t.Fatalf("change=%+v calls=%d err=%v", change, calls, err)
+	}
+	next, err := change.Apply(msgs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || info == nil || info.CompactedCount != 3 || info.KeptCount != 4 {
-		t.Fatalf("calls=%d info=%+v", calls, info)
+	if next[0].TextContent() != "task" {
+		t.Fatal("lost active task")
 	}
 	if err := agentgo.AssertMessageSequence(agentgo.ToMessages(next)); err != nil {
 		t.Fatal(err)
 	}
-	summary, ok := next[0].(ContextSummary)
-	if !ok || len(summary.RawMessages) != 3 {
+	summary, ok := next[1].(ContextSummary)
+	if !ok || len(summary.RawMessages) != 2 {
 		t.Fatalf("summary lost original evidence: %+v", next[0])
 	}
-	for i, m := range next[1:] {
+	for i, m := range next[2:] {
 		want, _ := msgs[i+3].ToMessage()
 		got, _ := m.ToMessage()
 		if got.TextContent() != want.TextContent() || got.GetRole() != want.GetRole() {

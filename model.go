@@ -73,10 +73,15 @@ type LoopConfig struct {
 	// Direct AgentLoop callers may leave it zero-valued.
 	InitialState AgentState
 
-	// Context lifecycle. ContextManager drives prompt projection, overflow
-	// recovery, and usage reporting. AgentMessage values lower themselves to
-	// Message only at the model-call boundary.
+	// ContextManager provides managed compaction, recovery and usage reporting.
 	ContextManager ContextManager
+	// Project optionally derives a request-local view before budgeting and lowering.
+	Project ProjectFunc
+	// CompactAt triggers Compactor when the assembled input reaches this token estimate.
+	// Zero disables threshold compaction. Provider overflow may still trigger recovery.
+	CompactAt int
+	// Compactor selects a history interval. When present it owns rewrites and recovery.
+	Compactor Compactor
 
 	// ToolResultMessageFactory optionally lifts a raw tool result into an
 	// application-specific message before it enters the transcript. Nil keeps

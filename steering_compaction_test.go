@@ -13,14 +13,14 @@ type steeringContext struct {
 	compact func() ContextCommitResult
 }
 
-func (m steeringContext) Transform(_ context.Context, input TransformContext) ([]AgentMessage, error) {
+func (m steeringContext) Transform(_ context.Context, input ProjectInput) ([]AgentMessage, error) {
 	msgs := input.Messages
 	return m.project(msgs).Messages, nil
 }
-func (m steeringContext) Compact(_ context.Context, input TransformContext, _ CompactReason) (ContextCommitResult, error) {
+func (m steeringContext) Compact(_ context.Context, input CompactInput, _ CompactReason) (ContextCommitResult, error) {
 	return m.compact(), nil
 }
-func (m steeringContext) RecoverOverflow(_ context.Context, input TransformContext, _ error) (ContextRecoveryResult, error) {
+func (m steeringContext) RecoverOverflow(_ context.Context, input CompactInput, _ error) (ContextRecoveryResult, error) {
 	msgs := input.Messages
 	return m.recover(msgs), nil
 }
@@ -52,7 +52,7 @@ func TestSteeringDuringCompactionReachesNextCall(t *testing.T) {
 			calls, commits, observed := 0, 0, 0
 			failed := &ContextOverflowError{Cause: errors.New("storage unavailable")}
 			events := runTestLoop(t, []AgentMessage{UserMsg("original task")}, AgentContext{}, LoopConfig{
-				ContextManager:      manager,
+				ContextManager: manager, Project: manager.Transform,
 				GetSteeringMessages: func() []AgentMessage { out := queued; queued = nil; return out },
 				CommitMessage: func(m AgentMessage) error {
 					if m.TextContent() == "focus on tests" {
@@ -161,7 +161,7 @@ func TestOverflowRetryViewRemainsSeparateFromBaseline(t *testing.T) {
 			},
 		}
 		events := runTestLoop(t, []AgentMessage{UserMsg("original baseline")}, AgentContext{}, LoopConfig{
-			ContextManager:      manager,
+			ContextManager: manager, Project: manager.Transform,
 			GetSteeringMessages: func() []AgentMessage { pending := queued; queued = nil; return pending },
 			Model: sequentialModel(func(_ int, req *LLMRequest) (*LLMResponse, error) {
 				models++

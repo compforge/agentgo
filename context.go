@@ -85,25 +85,25 @@ type ContextRecoveryResult struct {
 	SplitTurn      bool
 }
 
-// TransformContext carries the messages to project and their runtime's material
-// capability. Direct context-engine users may omit Artifacts when their policies
-// do not use material. AgentGo supplies it on all runtime-owned context calls.
-// Compact/RecoverOverflow receive an isolated CRUD collection; Transform receives
-// accepted runtime artifacts. Message and artifact payloads are shared values:
-// replace them rather than mutate in place. Callers outside AgentLoop own staging.
-type TransformContext struct {
+// CompactInput carries accepted history and staged artifacts. Direct callers
+// own artifact staging and publication of the resulting replacement.
+type CompactInput struct {
+	// BuildRequest projects a history prefix using the conversation's actual request builder.
+	// Available for Loop-owned compaction; standalone callers may omit it.
+	BuildRequest func(context.Context, []AgentMessage) (LLMRequest, error)
+	// RequestTokens is the projected input estimate, including system and tool schemas.
+	RequestTokens *int
 	// ModelExecutor is the explicit model policy for auxiliary calls.
 	ModelExecutor *ModelExecutor
 	Artifacts     ArtifactManager
 	Messages      []AgentMessage
 }
 
-// ContextManager owns prompt projection, committed rewrites, overflow
+// ContextManager owns committed rewrites, overflow
 // recovery, and usage reporting for long-running agent sessions.
 //
 // The manager deliberately distinguishes between transient prompt projection
 // and explicit baseline rewrites:
-//   - Transform builds a prompt view for one LLM call without committing it.
 //   - Compact prepares an explicit baseline rewrite such as /compact.
 //   - RecoverOverflow produces a retryable prompt view after context overflow
 //     and may optionally return a new committed baseline.
@@ -113,21 +113,17 @@ type TransformContext struct {
 //   - Snapshot reports the current active view and recent rewrite details for
 //     debugging and UI surfaces.
 type ContextManager interface {
-	// Transform builds the model view without mutating messages or committing
-	// history. It may expand, shrink, or rewrite the view independently of budget.
-	Transform(ctx context.Context, input TransformContext) ([]AgentMessage, error)
-
 	// Compact returns an explicit baseline rewrite. Threshold requests must be
 	// no-ops when the baseline fits the configured budget. The caller is
 	// responsible for replacing its runtime baseline with the returned Messages
 	// when Changed is true.
-	Compact(ctx context.Context, input TransformContext, reason CompactReason) (ContextCommitResult, error)
+	Compact(ctx context.Context, input CompactInput, reason CompactReason) (ContextCommitResult, error)
 
 	// RecoverOverflow produces a retryable view after a provider reports
 	// context overflow. When ShouldCommit is true, CommitMessages should replace
 	// the runtime baseline before continuing and staged artifact changes are accepted.
 	// Otherwise View is request-local and staged CRUD changes are discarded.
-	RecoverOverflow(ctx context.Context, input TransformContext, cause error) (ContextRecoveryResult, error)
+	RecoverOverflow(ctx context.Context, input CompactInput, cause error) (ContextRecoveryResult, error)
 
 	// Sync tells the manager what the current runtime baseline is after restore,
 	// clear, import, or any other external replacement of messages.

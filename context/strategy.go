@@ -6,19 +6,8 @@ import (
 	"github.com/compforge/agentgo"
 )
 
-// Compactor is the only extension point for context reduction. AgentGo ships
-// a default policy; applications may replace it directly. expect is the
-// desired output ratio relative to input.Messages: 1 means no reduction
-// and 0 asks for the strongest reduction the compactor can provide. Policies
-// may summarize, archive to host-owned files, and replace or register artifacts.
-// AgentLoop supplies a staged ArtifactManager shared by every chain stage;
-// messages and CRUD changes publish together only after successful acceptance.
-// Values remain shared: replace them instead of mutating payloads in place.
-// External files are host-owned side effects and are not rolled back by AgentGo.
-// Direct callers own staging and acceptance outside the Loop.
-type Compactor interface {
-	Compact(ctx context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error)
-}
+// Compactor proposes a replacement of a closed interval of history.
+type Compactor = agentgo.Compactor
 
 type compactorChain struct {
 	compactors []Compactor
@@ -28,34 +17,19 @@ type windowAwareCompactor interface {
 	setContextWindow(window, reserve int)
 }
 
-// Chain combines compactors into one policy. Every stage receives the ratio
-// still required to reach the original request, and later stages are skipped
-// once that target has been met.
+// Chain tries policies in order until one proposes a rewrite.
 func Chain(compactors ...Compactor) Compactor {
 	return &compactorChain{compactors: append([]Compactor(nil), compactors...)}
 }
 
-func (c *compactorChain) Compact(ctx context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
-	messages := input.Messages
-	view := copyMessages(messages)
-	target := int(float64(EstimateTotal(view)) * clampRatio(expect))
-	for _, compactor := range c.compactors {
-		if EstimateTotal(view) <= target {
-			break
+func (c *compactorChain) Compact(ctx context.Context, input agentgo.CompactInput, reason agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
+	for _, policy := range c.compactors {
+		next, err := policy.Compact(ctx, input, reason)
+		if err != nil || next != nil {
+			return next, err
 		}
-		current := EstimateTotal(view)
-		stageExpect := 0.0
-		if current > 0 {
-			stageExpect = float64(target) / float64(current)
-		}
-		input.Messages = view
-		next, err := compactor.Compact(ctx, input, clampRatio(stageExpect))
-		if err != nil {
-			return nil, err
-		}
-		view = next
 	}
-	return view, nil
+	return nil, nil
 }
 
 func (c *compactorChain) setContextWindow(window, reserve int) {

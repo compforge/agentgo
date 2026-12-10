@@ -161,7 +161,7 @@ type lifecycleManager struct {
 	failure string
 }
 
-func (m lifecycleManager) Transform(ctx context.Context, input TransformContext) ([]AgentMessage, error) {
+func (m lifecycleManager) Transform(ctx context.Context, input ProjectInput) ([]AgentMessage, error) {
 	messages := input.Messages
 	if m.failure == "panic" {
 		panic("projection failed")
@@ -171,7 +171,7 @@ func (m lifecycleManager) Transform(ctx context.Context, input TransformContext)
 	}
 	return messages, nil
 }
-func (m lifecycleManager) RecoverOverflow(ctx context.Context, input TransformContext, cause error) (ContextRecoveryResult, error) {
+func (m lifecycleManager) RecoverOverflow(ctx context.Context, input CompactInput, cause error) (ContextRecoveryResult, error) {
 	messages := input.Messages
 	if m.failure == "overflow" {
 		return ContextRecoveryResult{}, errors.New("recovery failed")
@@ -204,9 +204,9 @@ func TestLifecycleFailedTurnDoesNotCommitProgress(t *testing.T) {
 					cfg.ContextManager = lifecycleManager{failure: "overflow"}
 				}
 			case "context_error":
-				cfg.ContextManager = lifecycleManager{failure: "error"}
+				cfg.Project = lifecycleManager{failure: "error"}.Transform
 			case "context_panic":
-				cfg.ContextManager = lifecycleManager{failure: "panic"}
+				cfg.Project = lifecycleManager{failure: "panic"}.Transform
 			case "commit":
 				cfg.CommitMessage = func(message AgentMessage) error {
 					if modelMessage, include := message.ToMessage(); include && modelMessage.Role == RoleAssistant {

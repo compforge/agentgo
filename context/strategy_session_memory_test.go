@@ -42,7 +42,7 @@ func TestSessionMemoryCompactorNoopWhenNoSeed(t *testing.T) {
 		KeepRecentTokens: 1000,
 	})
 	msgs := sessionMemoryConvo()
-	out, err := s.Compact(context.Background(), agentgo.TransformContext{Messages: msgs}, 0.25)
+	out, err := runPolicy(t, s, msgs)
 	if err != nil {
 		t.Fatalf("apply err: %v", err)
 	}
@@ -51,15 +51,18 @@ func TestSessionMemoryCompactorNoopWhenNoSeed(t *testing.T) {
 	}
 }
 
-func TestSessionMemoryCompactorNoopAtFullRatio(t *testing.T) {
+func TestSessionMemoryCompactorKeepsShortHistory(t *testing.T) {
 	t.Parallel()
 
 	s := NewSessionMemoryCompactor(SessionMemoryConfig{
 		SeedFn:           func() (string, error) { return "# Session Memory\n\nRich state.", nil },
 		KeepRecentTokens: 1000,
 	})
-	msgs := sessionMemoryConvo()
-	_, err := s.Compact(context.Background(), agentgo.TransformContext{Messages: msgs}, 1)
+	msgs := []agentgo.AgentMessage{agentgo.UserMsg("recent")}
+	out, err := runPolicy(t, s, msgs)
+	if len(out) != 1 || out[0].TextContent() != "recent" {
+		t.Fatal(out)
+	}
 	if err != nil {
 		t.Fatalf("apply err: %v", err)
 	}
@@ -78,7 +81,7 @@ func TestSessionMemoryCompactorAppliesSeedWithoutLLM(t *testing.T) {
 		KeepRecentTokens: 200,
 	})
 	msgs := sessionMemoryConvo()
-	out, err := s.Compact(context.Background(), agentgo.TransformContext{Messages: msgs}, 0.25)
+	out, err := runPolicy(t, s, msgs)
 	if err != nil {
 		t.Fatalf("apply err: %v", err)
 	}
@@ -110,7 +113,7 @@ func TestSessionMemoryCompactorTruncatesOversizedSeed(t *testing.T) {
 		MaxSeedRunes:     1000,
 	})
 	msgs := sessionMemoryConvo()
-	out, err := s.Compact(context.Background(), agentgo.TransformContext{Messages: msgs}, 0.25)
+	out, err := runPolicy(t, s, msgs)
 	if err != nil {
 		t.Fatalf("apply err: %v", err)
 	}
@@ -131,7 +134,7 @@ func TestSessionMemoryCompactorSeedErrorFallsThrough(t *testing.T) {
 		KeepRecentTokens: 200,
 	})
 	msgs := sessionMemoryConvo()
-	out, err := s.Compact(context.Background(), agentgo.TransformContext{Messages: msgs}, 0.25)
+	out, err := runPolicy(t, s, msgs)
 	if err != nil {
 		t.Fatalf("errors from SeedFn must not bubble up: %v", err)
 	}

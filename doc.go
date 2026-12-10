@@ -33,11 +33,11 @@
 // transcript type; Message is the model protocol type produced only at the
 // call boundary. Artifact identifies application-owned material independently of
 // messages. AgentGo owns the [ArtifactManager] and supplies it through hook,
-// middleware, and [TransformContext] inputs. [AgentState.Artifacts] carries its
+// middleware, [ProjectInput], and [CompactInput]. [AgentState.Artifacts] carries its
 // values through snapshots; applications register their concrete types with the
 // codec and own extraction, associations, rendering, and storage timing.
-// Compaction stages messages and artifact CRUD for acceptance together; a final
-// Transform builds each request view independently of compaction budgets.
+// [ProjectFunc] builds the request view used for threshold estimation. Compaction
+// stages message replacements and artifact CRUD for acceptance together.
 // Users of agentgo/context add context.CodecOptions() to [NewCodec] to persist
 // summary and projection representations, including their original messages.
 // [AgentState] describes Loop-owned execution state, while
@@ -53,7 +53,7 @@
 // summary and standalone calls. It consumes a model stream, applies middleware,
 // publishes execution facts, and returns the final message or partial failure
 // evidence. Inject it with [WithModelExecutor] or [LoopConfig.ModelExecutor];
-// auxiliary context work receives it in [TransformContext.ModelExecutor]. The
+// auxiliary context work receives it in [CompactInput.ModelExecutor]. The
 // caller owns retries and whether a result becomes conversation history.
 //
 // Models are adapters behind the [ChatModel] interface; the kernel imports no

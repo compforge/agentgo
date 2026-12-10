@@ -455,14 +455,12 @@ type applicationToolMessage struct {
 	text   string
 }
 
-func (m applicationToolMessage) GetRole() agentgo.Role                           { return agentgo.RoleTool }
-func (m applicationToolMessage) GetTimestamp() time.Time                         { return time.Time{} }
-func (m applicationToolMessage) Raw() agentgo.AgentMessage                       { return m }
-func (m applicationToolMessage) Priority() int                                   { return 0 }
-func (m applicationToolMessage) TextContent() string                             { return m.text }
-func (m applicationToolMessage) ThinkingContent() string                         { return "" }
-func (m applicationToolMessage) HasToolCalls() bool                              { return false }
-func (m applicationToolMessage) Compact(float64) (agentgo.AgentMessage, float64) { return m, 1 }
+func (m applicationToolMessage) GetRole() agentgo.Role     { return agentgo.RoleTool }
+func (m applicationToolMessage) GetTimestamp() time.Time   { return time.Time{} }
+func (m applicationToolMessage) Raw() agentgo.AgentMessage { return m }
+func (m applicationToolMessage) TextContent() string       { return m.text }
+func (m applicationToolMessage) ThinkingContent() string   { return "" }
+func (m applicationToolMessage) HasToolCalls() bool        { return false }
 func (m applicationToolMessage) ToMessage() (agentgo.Message, bool) {
 	return agentgo.Message{
 		Role:    agentgo.RoleTool,

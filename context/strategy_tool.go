@@ -42,15 +42,15 @@ func NewToolResultCompactor(cfg ToolResultMicrocompactConfig) *ToolResultCompact
 	return &ToolResultCompactor{cfg: cfg}
 }
 
-func (s *ToolResultCompactor) Compact(_ context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
+func (s *ToolResultCompactor) Compact(_ context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
 	messages := input.Messages
-	if len(messages) == 0 || expect >= 1 {
-		return messages, nil
+	if len(messages) == 0 {
+		return nil, nil
 	}
 
 	candidates := findCompactableToolResults(messages, s.cfg.Classifier)
 	if len(candidates) == 0 {
-		return messages, nil
+		return nil, nil
 	}
 
 	keepRecent := s.cfg.KeepRecent
@@ -76,16 +76,12 @@ func (s *ToolResultCompactor) Compact(_ context.Context, input agentgo.Transform
 		protected[c.Index] = struct{}{}
 	}
 	if len(protected) == len(candidates) {
-		return messages, nil
+		return nil, nil
 	}
 
 	out := copyMessages(messages)
-	tokens := EstimateTotal(out)
-	target := int(float64(tokens) * clampRatio(expect))
+	first, end := len(messages), 0
 	for _, candidate := range candidates {
-		if tokens <= target {
-			break
-		}
 		if _, ok := protected[candidate.Index]; ok {
 			continue
 		}
@@ -93,7 +89,10 @@ func (s *ToolResultCompactor) Compact(_ context.Context, input agentgo.Transform
 		if !ok {
 			continue
 		}
-		before := EstimateTokens(out[candidate.Index])
+
+		if cleared, _ := msg.Metadata["compacted_tool_result"].(bool); cleared {
+			continue
+		}
 		next := msg
 		next.Content = []agentgo.ContentBlock{agentgo.TextBlock(s.clearedText(candidate.ToolName, msg))}
 		next.Metadata = cloneMetadata(msg.Metadata)
@@ -103,10 +102,21 @@ func (s *ToolResultCompactor) Compact(_ context.Context, input agentgo.Transform
 		next.Metadata["compacted_tool_result"] = true
 		next.Metadata["compacted_tool_name"] = candidate.ToolName
 		out[candidate.Index] = newProjectedMessage(out[candidate.Index], next)
-		tokens -= before - EstimateTokens(out[candidate.Index])
+		first = min(first, candidate.Index)
+		end = candidate.Index + 1
 	}
 
-	return out, nil
+	if end == 0 {
+		return nil, nil
+	}
+	// Carry complete tool groups at both cut points.
+	for first > 0 && messages[first].GetRole() == agentgo.RoleTool {
+		first--
+	}
+	for end < len(messages) && messages[end].GetRole() == agentgo.RoleTool {
+		end++
+	}
+	return &agentgo.HistoryReplacement{Start: first, End: end, Messages: out[first:end]}, nil
 }
 
 func (s *ToolResultCompactor) clearedText(toolName string, original agentgo.Message) string {

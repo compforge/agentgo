@@ -109,10 +109,6 @@ type codecApplicationMessage struct {
 func (m *codecApplicationMessage) GetRole() Role           { return RoleUser }
 func (m *codecApplicationMessage) GetTimestamp() time.Time { return m.Timestamp }
 func (m *codecApplicationMessage) Raw() AgentMessage       { return m }
-func (m *codecApplicationMessage) Priority() int           { return 0 }
-func (m *codecApplicationMessage) Compact(float64) (AgentMessage, float64) {
-	return m, 1
-}
 func (m *codecApplicationMessage) TextContent() string     { return m.Text }
 func (m *codecApplicationMessage) ThinkingContent() string { return "" }
 func (m *codecApplicationMessage) HasToolCalls() bool      { return false }

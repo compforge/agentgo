@@ -3,6 +3,7 @@ package agentgo_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +12,14 @@ import (
 	agentcontext "github.com/compforge/agentgo/context"
 )
 
-type artifactCompactorFunc func(context.Context, agentgo.TransformContext, float64) ([]agentgo.AgentMessage, error)
+type artifactCompactorFunc func(context.Context, agentgo.CompactInput, agentgo.CompactReason) ([]agentgo.AgentMessage, error)
 
-func (f artifactCompactorFunc) Compact(ctx context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
-	return f(ctx, input, expect)
+func (f artifactCompactorFunc) Compact(ctx context.Context, input agentgo.CompactInput, reason agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
+	msgs, err := f(ctx, input, reason)
+	if err != nil || reflect.DeepEqual(input.Messages, msgs) {
+		return nil, err
+	}
+	return &agentgo.HistoryReplacement{End: len(input.Messages), Messages: msgs}, nil
 }
 
 func TestCompactionPublishesMessagesAndArtifactsTogether(t *testing.T) {
@@ -24,7 +29,7 @@ func TestCompactionPublishesMessagesAndArtifactsTogether(t *testing.T) {
 			var live agentgo.ArtifactManager
 			compactCalls, transformCalls, modelCalls, commits := 0, 0, 0, 0
 			original := agentgo.UserMsg(strings.Repeat("history ", 1000))
-			compactor := artifactCompactorFunc(func(_ context.Context, input agentgo.TransformContext, _ float64) ([]agentgo.AgentMessage, error) {
+			compactor := artifactCompactorFunc(func(_ context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) ([]agentgo.AgentMessage, error) {
 				compactCalls++
 				if input.Artifacts == live {
 					t.Fatal("compaction received live manager")
@@ -57,21 +62,20 @@ func TestCompactionPublishesMessagesAndArtifactsTogether(t *testing.T) {
 			if mode == "overflow" {
 				window = 100000
 			}
-			engine := agentcontext.NewEngine(agentcontext.EngineConfig{ContextWindow: window, ReserveTokens: 100, Compactor: agentcontext.Chain(compactor), Transformers: []agentcontext.Transformer{
-				agentcontext.TransformFunc(func(_ context.Context, input agentgo.TransformContext) ([]agentgo.AgentMessage, error) {
-					transformCalls++
-					if mode != "overflow" || modelCalls > 0 {
-						if got, ok := input.Artifacts.GetArtifact("file"); !ok || got.(runtimeArtifact).Text != "archive.txt" {
-							t.Error("transform ran before artifact commit")
-						}
+			engine := agentcontext.NewEngine(agentcontext.EngineConfig{ContextWindow: window, ReserveTokens: 100, Compactor: agentcontext.Chain(compactor)})
+			project := func(_ context.Context, input agentgo.ProjectInput) ([]agentgo.AgentMessage, error) {
+				transformCalls++
+				if commits > 0 {
+					if got, ok := input.Artifacts.GetArtifact("file"); !ok || got.(runtimeArtifact).Text != "archive.txt" {
+						t.Error("transform ran before artifact commit")
 					}
-					return input.Messages, nil
-				}),
-			}})
+				}
+				return input.Messages, nil
+			}
 			var final *agentgo.AgentState
 			compactEvents := 0
 			events := agentgo.AgentLoop(t.Context(), []agentgo.AgentMessage{original}, agentgo.AgentContext{}, agentgo.LoopConfig{
-				Model: executionTestModel{reply: "done"}, ContextManager: engine,
+				Model: executionTestModel{reply: "done"}, ContextManager: engine, Project: project,
 				BeforeTurn: func(_ context.Context, turn agentgo.BeforeTurnContext) ([]agentgo.AgentMessage, error) {
 					live = turn.Artifacts
 					if err := live.AddArtifact(runtimeArtifact{"keep", "original"}, false); err != nil {
@@ -120,11 +124,11 @@ func TestCompactionPublishesMessagesAndArtifactsTogether(t *testing.T) {
 			failure := mode == "compact_error" || mode == "commit_error" || mode == "panic"
 			got := artifactMap(final.Artifacts)
 			if failure {
-				if got["keep"] != "original" || got["delete"] != "old" || len(got) != 2 || len(final.Messages) != 1 || final.Messages[0].TextContent() != original.TextContent() || modelCalls != 0 || transformCalls != 0 || compactEvents != 0 {
+				if got["keep"] != "original" || got["delete"] != "old" || len(got) != 2 || len(final.Messages) != 1 || final.Messages[0].TextContent() != original.TextContent() || modelCalls != 0 || transformCalls != 1 || compactEvents != 0 {
 					t.Fatalf("failed transaction leaked: artifacts=%v messages=%d model=%d transform=%d events=%d", got, len(final.Messages), modelCalls, transformCalls, compactEvents)
 				}
 			} else {
-				if got["keep"] != "replacement" || got["file"] != "archive.txt" || len(got) != 2 || commits != 1 || modelCalls != transformCalls {
+				if got["keep"] != "replacement" || got["file"] != "archive.txt" || len(got) != 2 || commits != 1 || transformCalls != 2 {
 					t.Fatalf("commit incomplete: artifacts=%v commits=%d models=%d transforms=%d", got, commits, modelCalls, transformCalls)
 				}
 			}
@@ -141,19 +145,19 @@ func (contextRetryError) RetryAfter() time.Duration { return time.Millisecond }
 func TestOrdinaryRetryTransformsOnceWithoutRecompacting(t *testing.T) {
 	compacts, transforms, models := 0, 0, 0
 	engine := agentcontext.NewEngine(agentcontext.EngineConfig{ContextWindow: 1, ReserveTokens: 1,
-		Compactor: artifactCompactorFunc(func(_ context.Context, input agentgo.TransformContext, _ float64) ([]agentgo.AgentMessage, error) {
+		Compactor: artifactCompactorFunc(func(_ context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) ([]agentgo.AgentMessage, error) {
 			compacts++
 			return input.Messages, nil
 		}),
-		Transformers: []agentcontext.Transformer{agentcontext.TransformFunc(func(_ context.Context, input agentgo.TransformContext) ([]agentgo.AgentMessage, error) {
-			transforms++
-			// Expansion has no relation to the compaction trigger.
-			return append(input.Messages, agentgo.UserMsg(strings.Repeat("expand ", 1000))), nil
-		})},
 	})
+	project := func(_ context.Context, input agentgo.ProjectInput) ([]agentgo.AgentMessage, error) {
+		transforms++
+		// Expansion has no relation to the compaction trigger.
+		return append(input.Messages, agentgo.UserMsg(strings.Repeat("expand ", 1000))), nil
+	}
 	var final *agentgo.AgentState
 	for event := range agentgo.AgentLoop(t.Context(), []agentgo.AgentMessage{agentgo.UserMsg("task")}, agentgo.AgentContext{}, agentgo.LoopConfig{
-		Model: executionTestModel{reply: "done"}, ContextManager: engine, MaxRetries: 1,
+		Model: executionTestModel{reply: "done"}, ContextManager: engine, Project: project, MaxRetries: 1,
 		ModelExecutor: agentgo.NewModelExecutor(agentgo.ModelExecutorConfig{Middlewares: []agentgo.ModelMiddleware{func(ctx context.Context, execution agentgo.ModelExecution, next agentgo.ModelExecuteFunc) (agentgo.ModelResult, error) {
 			models++
 			if execution.ID != "model-1" || execution.Attempt != models {

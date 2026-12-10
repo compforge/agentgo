@@ -104,7 +104,7 @@ func TestRunSummaryCompaction_CompactsAndPreservesRecentMessages(t *testing.T) {
 		},
 	}
 
-	cfg := summaryRunConfig{
+	cfg := FullSummaryConfig{
 		Model:            model,
 		ContextWindow:    16,
 		ReserveTokens:    4,
@@ -120,15 +120,11 @@ func TestRunSummaryCompaction_CompactsAndPreservesRecentMessages(t *testing.T) {
 				agentgo.ToolCallBlock(agentgo.ToolCall{ID: "2", Name: "edit", Args: []byte(`{"path":"new.go"}`)}),
 			},
 		},
-		agentgo.UserMsg("keep"),
+		agentgo.ToolResultMsg("1", []byte("true"), false), agentgo.ToolResultMsg("2", []byte("true"), false), agentgo.UserMsg("keep"),
 	}
-
-	out, info, err := runSummaryCompaction(context.Background(), cfg, msgs, msgs, true)
+	out, err := runPolicy(t, NewSummaryCompactor(cfg), msgs)
 	if err != nil {
 		t.Fatalf("unexpected compaction error: %v", err)
-	}
-	if info == nil {
-		t.Fatal("expected compaction info")
 	}
 	if len(out) != 2 {
 		t.Fatalf("expected compacted summary + recent message, got %d entries", len(out))

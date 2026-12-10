@@ -109,9 +109,9 @@ func TestContextTransformedEventUsesActualCompactedRepresentation(t *testing.T) 
 	agentCtx := &AgentContext{Messages: []AgentMessage{raw}}
 	events := make(chan Event, 8)
 	config := LoopConfig{
-		ContextManager: projectionCommitManager{
+		Project: projectionCommitManager{
 			projection: ContextCommitResult{Messages: []AgentMessage{outline}},
-		},
+		}.Transform,
 		Model: mockModel(assistantMsg("done", StopReasonStop)),
 	}
 	if _, _, err := callLLM(context.Background(), agentCtx, config, 1, 1, eventSink{ctx: context.Background(), ch: events}, nil); err != nil {

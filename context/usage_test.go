@@ -45,16 +45,15 @@ func TestContextUsageIgnoresEmptyOrFailedCalibration(t *testing.T) {
 
 type removePrefix struct{}
 
-func (removePrefix) Compact(_ context.Context, input agentgo.TransformContext, _ float64) ([]agentgo.AgentMessage, error) {
-	messages := input.Messages
-	return messages[1:], nil
+func (removePrefix) Compact(_ context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
+	return &agentgo.HistoryReplacement{End: 1}, nil
 }
 
 func TestCompactionInvalidatesOldPromptUsageAndPreservesRaw(t *testing.T) {
 	assistant := agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.TextBlock("kept")}, Usage: &agentgo.Usage{Input: 90000}}
 	messages := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("x", 4000)), assistant}
 	engine := NewEngine(EngineConfig{ContextWindow: 1000, ReserveTokens: 100, Compactor: removePrefix{}})
-	projection, err := engine.Compact(context.Background(), agentgo.TransformContext{Messages: messages}, agentgo.CompactReasonThreshold)
+	projection, err := engine.Compact(context.Background(), agentgo.CompactInput{Messages: messages}, agentgo.CompactReasonThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +80,7 @@ func TestCompactionInvalidatesOldPromptUsageAndPreservesRaw(t *testing.T) {
 func TestNoOpCompactionKeepsCalibration(t *testing.T) {
 	messages := []agentgo.AgentMessage{agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.TextBlock("kept")}, Usage: &agentgo.Usage{Input: 90000}}}
 	engine := NewEngine(EngineConfig{ContextWindow: 1000, ReserveTokens: 100, Compactor: Chain()})
-	projection, err := engine.Compact(context.Background(), agentgo.TransformContext{Messages: messages}, agentgo.CompactReasonThreshold)
+	projection, err := engine.Compact(context.Background(), agentgo.CompactInput{Messages: messages}, agentgo.CompactReasonThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,10 +91,10 @@ func TestNoOpCompactionKeepsCalibration(t *testing.T) {
 
 func TestLatestToolArgumentsTriggerCompaction(t *testing.T) {
 	args, _ := json.Marshal(map[string]string{"body": strings.Repeat("x", 40000)})
-	assistant := agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.ToolCallBlock(agentgo.ToolCall{Name: "submit", Args: args})}, Usage: &agentgo.Usage{Input: 100}}
+	assistant := agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.ToolCallBlock(agentgo.ToolCall{ID: "submit-1", Name: "submit", Args: args})}, Usage: &agentgo.Usage{Input: 100}}
 	compactor := &replacingCompactor{text: "summary"}
 	engine := NewEngine(EngineConfig{ContextWindow: 5000, ReserveTokens: 100, Compactor: compactor})
-	result, err := engine.Compact(context.Background(), agentgo.TransformContext{Messages: []agentgo.AgentMessage{assistant}}, agentgo.CompactReasonThreshold)
+	result, err := engine.Compact(context.Background(), agentgo.CompactInput{Messages: []agentgo.AgentMessage{assistant, agentgo.ToolResultMsg("submit-1", []byte("true"), false)}}, agentgo.CompactReasonThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}

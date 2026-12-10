@@ -129,7 +129,7 @@ is determined by model_exec_end and its error; no agent_end is manufactured.
 
 Share an executor with an Agent via `WithModelExecutor(executor)`, or set
 `LoopConfig.ModelExecutor` for a bare Loop. Context preparation receives it in
-`TransformContext.ModelExecutor`; summaries pass staged `Artifacts` explicitly.
+`CompactInput.ModelExecutor`; summaries pass staged `Artifacts` explicitly.
 Tools that call models receive the executor through their own constructor or
 closure. Context carries cancellation, parent execution coordinates and internal
 run event routing, never middleware configuration. A nil executor uses the default

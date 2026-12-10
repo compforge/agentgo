@@ -320,7 +320,7 @@ func TestCallLLM_CommitsProjectedContextWhenRequested(t *testing.T) {
 	}
 	close(events)
 	gotEvents := collectEvents(events)
-	wantPrefix := []EventType{EventContextPrepareStart, EventContextPrepareEnd, EventContextCompacted, EventContextPrepareStart, EventContextPrepareEnd, EventContextProjected}
+	wantPrefix := []EventType{EventContextPrepareStart, EventContextPrepareEnd, EventContextCompacted, EventContextProjected}
 	for i, want := range wantPrefix {
 		if len(gotEvents) <= i || gotEvents[i].Type != want {
 			t.Fatalf("event %d = %+v, want preparation then compaction before model events", i, gotEvents)
@@ -1830,7 +1830,7 @@ type projectionCommitManager struct {
 	recovery   ContextRecoveryResult
 }
 
-func (m projectionCommitManager) Transform(ctx context.Context, input TransformContext) ([]AgentMessage, error) {
+func (m projectionCommitManager) Transform(ctx context.Context, input ProjectInput) ([]AgentMessage, error) {
 	msgs := input.Messages
 	if m.projection.Messages != nil {
 		return m.projection.Messages, nil
@@ -1838,11 +1838,11 @@ func (m projectionCommitManager) Transform(ctx context.Context, input TransformC
 	return msgs, nil
 }
 
-func (m projectionCommitManager) Compact(ctx context.Context, input TransformContext, reason CompactReason) (ContextCommitResult, error) {
+func (m projectionCommitManager) Compact(ctx context.Context, input CompactInput, reason CompactReason) (ContextCommitResult, error) {
 	return m.projection, nil
 }
 
-func (m projectionCommitManager) RecoverOverflow(ctx context.Context, input TransformContext, cause error) (ContextRecoveryResult, error) {
+func (m projectionCommitManager) RecoverOverflow(ctx context.Context, input CompactInput, cause error) (ContextRecoveryResult, error) {
 	return m.recovery, nil
 }
 

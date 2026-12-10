@@ -3,6 +3,7 @@ package context
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,23 +13,22 @@ import (
 
 type failingCompactor struct{ callCount int }
 
-func (c *failingCompactor) Compact(context.Context, agentgo.TransformContext, float64) ([]agentgo.AgentMessage, error) {
+func (c *failingCompactor) Compact(context.Context, agentgo.CompactInput, agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
 	c.callCount++
 	return nil, fmt.Errorf("simulated failure")
 }
 
 type recordingCompactor struct {
-	expects []float64
+	reasons []agentgo.CompactReason
 	result  []agentgo.AgentMessage
 }
 
-func (c *recordingCompactor) Compact(_ context.Context, input agentgo.TransformContext, expect float64) ([]agentgo.AgentMessage, error) {
-	messages := input.Messages
-	c.expects = append(c.expects, expect)
+func (c *recordingCompactor) Compact(_ context.Context, input agentgo.CompactInput, reason agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
+	c.reasons = append(c.reasons, reason)
 	if c.result != nil {
-		return copyMessages(c.result), nil
+		return &agentgo.HistoryReplacement{End: len(input.Messages), Messages: c.result}, nil
 	}
-	return copyMessages(messages), nil
+	return nil, nil
 }
 
 type replacingCompactor struct {
@@ -36,9 +36,9 @@ type replacingCompactor struct {
 	calls int
 }
 
-func (c *replacingCompactor) Compact(_ context.Context, _ agentgo.TransformContext, _ float64) ([]agentgo.AgentMessage, error) {
+func (c *replacingCompactor) Compact(_ context.Context, input agentgo.CompactInput, _ agentgo.CompactReason) (*agentgo.HistoryReplacement, error) {
 	c.calls++
-	return []agentgo.AgentMessage{agentgo.UserMsg(c.text)}, nil
+	return &agentgo.HistoryReplacement{End: len(input.Messages), Messages: []agentgo.AgentMessage{agentgo.UserMsg(c.text)}}, nil
 }
 
 func trimCompactor() Compactor {
@@ -50,28 +50,26 @@ func trimCompactor() Compactor {
 	})
 }
 
-func TestCompactorChainStopsAtRequestedRatio(t *testing.T) {
+func TestCompactorChainStopsAtFirstReplacement(t *testing.T) {
 	first := &replacingCompactor{text: strings.Repeat("x", 2000)}
 	second := &replacingCompactor{text: "terminal"}
-	chain := Chain(first, second)
+	noop := &recordingCompactor{}
+	chain := Chain(noop, first, second)
 	input := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("x", 4000))}
 
-	if _, err := chain.Compact(t.Context(), agentgo.TransformContext{Messages: input}, 0.6); err != nil {
+	if _, err := chain.Compact(t.Context(), agentgo.CompactInput{Messages: input}, agentgo.CompactReasonManual); err != nil {
 		t.Fatal(err)
 	}
 	if first.calls != 1 || second.calls != 0 {
 		t.Fatalf("calls = (%d, %d), want (1, 0)", first.calls, second.calls)
 	}
 
-	if _, err := chain.Compact(t.Context(), agentgo.TransformContext{Messages: input}, 0.25); err != nil {
-		t.Fatal(err)
-	}
-	if first.calls != 2 || second.calls != 1 {
-		t.Fatalf("calls = (%d, %d), want (2, 1)", first.calls, second.calls)
+	if len(noop.reasons) != 1 {
+		t.Fatal("missing fallback attempt")
 	}
 }
 
-func TestContextEngineProjectUsesAggregateRatioAndTracksUsage(t *testing.T) {
+func TestContextEngineTrimsOldTextAndTracksUsage(t *testing.T) {
 	engine := NewEngine(EngineConfig{ContextWindow: 1024, Compactor: trimCompactor()})
 	msgs := []agentgo.AgentMessage{
 		agentgo.UserMsg(strings.Repeat("a", 800)),
@@ -80,7 +78,7 @@ func TestContextEngineProjectUsesAggregateRatioAndTracksUsage(t *testing.T) {
 	engine.Sync(msgs)
 	rawFirst := msgs[0].TextContent()
 
-	proj, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold)
+	proj, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +116,11 @@ func TestContextEngineProjectCanCommitCompactedMessages(t *testing.T) {
 		agentgo.UserMsg(strings.Repeat("a", 800)),
 		agentgo.UserMsg("recent"),
 	}
-	proj, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold)
+	proj, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !proj.Changed || len(proj.Messages) != len(proj.Messages) {
+	if !proj.Changed || len(proj.Messages) != len(msgs) {
 		t.Fatalf("projection did not request a matching commit: %+v", proj)
 	}
 	if proj.Compaction == nil || proj.Compaction.Committed {
@@ -135,7 +133,7 @@ func TestContextEngineProjectCanCommitCompactedMessages(t *testing.T) {
 
 func TestContextEngineProjectBelowThresholdHasNoCompaction(t *testing.T) {
 	engine := NewEngine(EngineConfig{ContextWindow: 128_000, Compactor: trimCompactor()})
-	proj, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: []agentgo.AgentMessage{agentgo.UserMsg("small")}}, agentgo.CompactReasonThreshold)
+	proj, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: []agentgo.AgentMessage{agentgo.UserMsg("small")}}, agentgo.CompactReasonThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,30 +142,22 @@ func TestContextEngineProjectBelowThresholdHasNoCompaction(t *testing.T) {
 	}
 }
 
-func TestContextEnginePassesCalculatedAndForcedRatios(t *testing.T) {
+func TestContextEnginePassesCompactReason(t *testing.T) {
 	compactor := &recordingCompactor{}
 	engine := NewEngine(EngineConfig{ContextWindow: 100, ReserveTokens: 20, Compactor: compactor})
 	msgs := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("x", 800))}
-	before := EstimateContextTokens(msgs).Tokens
 
-	if _, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
+	if _, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
 		t.Fatal(err)
 	}
-	want := float64(80) / float64(before)
-	if len(compactor.expects) != 1 || compactor.expects[0] != want {
-		t.Fatalf("project expects = %v, want [%f]", compactor.expects, want)
-	}
-	if _, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonManual); err != nil {
+	if _, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonManual); err != nil {
 		t.Fatal(err)
 	}
-	if got := compactor.expects[len(compactor.expects)-1]; got != 0 {
-		t.Fatalf("manual compact expect = %f, want 0", got)
-	}
-	if _, err := engine.RecoverOverflow(t.Context(), agentgo.TransformContext{Messages: msgs}, context.DeadlineExceeded); err != nil {
+	if _, err := engine.RecoverOverflow(t.Context(), agentgo.CompactInput{Messages: msgs}, context.DeadlineExceeded); err != nil {
 		t.Fatal(err)
 	}
-	if got := compactor.expects[len(compactor.expects)-1]; got != 0 {
-		t.Fatalf("overflow expect = %f, want 0", got)
+	if !slices.Equal(compactor.reasons, []agentgo.CompactReason{agentgo.CompactReasonThreshold, agentgo.CompactReasonManual, agentgo.CompactReasonOverflow}) {
+		t.Fatal(compactor.reasons)
 	}
 }
 
@@ -175,7 +165,7 @@ func TestContextEngineForcedCompactionReportsReason(t *testing.T) {
 	msgs := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("x", 800))}
 
 	manualEngine := NewEngine(EngineConfig{ContextWindow: 1024, Compactor: &replacingCompactor{text: "small"}})
-	manual, err := manualEngine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonManual)
+	manual, err := manualEngine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonManual)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +174,7 @@ func TestContextEngineForcedCompactionReportsReason(t *testing.T) {
 	}
 
 	recoveryEngine := NewEngine(EngineConfig{ContextWindow: 1024, Compactor: &replacingCompactor{text: "small"}})
-	recovery, err := recoveryEngine.RecoverOverflow(t.Context(), agentgo.TransformContext{Messages: msgs}, context.DeadlineExceeded)
+	recovery, err := recoveryEngine.RecoverOverflow(t.Context(), agentgo.CompactInput{Messages: msgs}, context.DeadlineExceeded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +202,7 @@ func TestContextEngineCompactProducesSummaryAndRetainsRaw(t *testing.T) {
 	engine := NewEngine(EngineConfig{ContextWindow: 1024, Compactor: summary})
 	msgs := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("a", 4000)), agentgo.UserMsg("keep")}
 
-	result, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonManual)
+	result, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonManual)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,29 +228,22 @@ func TestSummaryCompactorKeepsCompactedRecentView(t *testing.T) {
 	model := stubModel{generate: func(context.Context, []agentgo.Message, []agentgo.ToolSpec, ...agentgo.CallOption) (*agentgo.LLMResponse, error) {
 		return &agentgo.LLMResponse{Message: agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.TextBlock("<summary>old history</summary>")}}}, nil
 	}}
-	recent := stagedMessage{contents: []string{strings.Repeat("r", 8000), "recent-ref"}}
-	compactor := Chain(
-		NewMessageCompactor(),
-		NewSummaryCompactor(FullSummaryConfig{Model: model, KeepRecentTokens: 1}),
-	)
+	recent := newProjectedMessage(agentgo.UserMsg("raw recent"), agentgo.UserMsg("recent-ref"))
+	compactor := NewSummaryCompactor(FullSummaryConfig{Model: model, KeepRecentTokens: 1})
 	messages := []agentgo.AgentMessage{
 		agentgo.UserMsg(strings.Repeat("old", 4000)),
 		recent,
 	}
 
-	out, err := compactor.Compact(t.Context(), agentgo.TransformContext{Messages: messages}, 0)
+	out, err := runPolicy(t, compactor, messages)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(out) != 2 {
 		t.Fatalf("messages = %d, want summary plus recent message", len(out))
 	}
-	kept, ok := out[1].(stagedMessage)
-	if !ok || kept.stage != 1 {
-		t.Fatalf("recent message = %#v, want compacted stage", out[1])
-	}
-	if raw := kept.Raw().(stagedMessage); raw.stage != 0 {
-		t.Fatalf("recent raw stage = %d, want 0", raw.stage)
+	if out[1].TextContent() != "recent-ref" || out[1].Raw().TextContent() != "raw recent" {
+		t.Fatal("recent history changed")
 	}
 }
 
@@ -274,10 +257,7 @@ func TestSummaryCompactorSeesRawToolEvidence(t *testing.T) {
 		}
 		return &agentgo.LLMResponse{Message: agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.TextBlock("<summary>summary body</summary>")}}}, nil
 	}}
-	compactor := Chain(
-		NewToolResultCompactor(ToolResultMicrocompactConfig{KeepRecent: 1}),
-		NewSummaryCompactor(FullSummaryConfig{Model: model, KeepRecentTokens: 1}),
-	)
+	compactor := NewSummaryCompactor(FullSummaryConfig{Model: model, KeepRecentTokens: 1})
 	msgs := []agentgo.AgentMessage{
 		agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{
 			agentgo.ToolCallBlock(agentgo.ToolCall{ID: "tc1", Name: "read", Args: []byte(`{"path":"main.go"}`)}),
@@ -287,7 +267,8 @@ func TestSummaryCompactorSeesRawToolEvidence(t *testing.T) {
 		agentgo.ToolResultMsg("tc2", []byte(`"recent"`), false),
 		agentgo.UserMsg("keep"),
 	}
-	if _, err := compactor.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, 0); err != nil {
+	msgs[1] = newProjectedMessage(msgs[1], agentgo.ToolResultMsg("tc1", []byte(DefaultClearedToolResult), false))
+	if _, err := compactor.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonManual); err != nil {
 		t.Fatal(err)
 	}
 	if sawPlaceholder || !sawRaw {
@@ -323,7 +304,7 @@ func TestToolResultCompactorDeduplicatesIdenticalCalls(t *testing.T) {
 
 	t.Run("identical", func(t *testing.T) {
 		msgs := build(6, func(int) string { return `{"chapter":119}` })
-		out, err := compactor.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, 0)
+		out, err := runPolicy(t, compactor, msgs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,7 +318,7 @@ func TestToolResultCompactorDeduplicatesIdenticalCalls(t *testing.T) {
 
 	t.Run("distinct", func(t *testing.T) {
 		msgs := build(6, func(i int) string { return fmt.Sprintf(`{"chapter":%d}`, i) })
-		out, err := compactor.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, 0)
+		out, err := runPolicy(t, compactor, msgs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -350,7 +331,7 @@ func TestToolResultCompactorDeduplicatesIdenticalCalls(t *testing.T) {
 func TestContextEngineSnapshotAndSync(t *testing.T) {
 	engine := NewEngine(EngineConfig{ContextWindow: 1024, Compactor: trimCompactor()})
 	msgs := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("a", 800)), agentgo.UserMsg("recent")}
-	if _, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
+	if _, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := engine.Snapshot()
@@ -383,17 +364,17 @@ func TestCircuitBreakerTripsAndRetries(t *testing.T) {
 	})
 	msgs := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("x", 500))}
 	for range 2 {
-		if _, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold); err == nil {
+		if _, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold); err == nil {
 			t.Fatal("expected compactor failure")
 		}
 	}
-	if _, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
+	if _, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
 		t.Fatalf("breaker should skip one cycle: %v", err)
 	}
 	if event.Reason != "circuit_breaker" || event.Failures != 2 || event.Changed {
 		t.Fatalf("unexpected breaker event: %+v", event)
 	}
-	if _, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold); err == nil {
+	if _, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold); err == nil {
 		t.Fatal("breaker should retry after the skipped cycle")
 	}
 	if compactor.callCount != 3 {
@@ -405,7 +386,7 @@ func TestCircuitBreakerResetsAfterSuccessfulRewrite(t *testing.T) {
 	engine := NewEngine(EngineConfig{ContextWindow: 64, ReserveTokens: 1, Compactor: trimCompactor()})
 	engine.consecutiveFailures = 2
 	msgs := []agentgo.AgentMessage{agentgo.UserMsg(strings.Repeat("a", 800)), agentgo.UserMsg("recent")}
-	if _, err := engine.Compact(t.Context(), agentgo.TransformContext{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
+	if _, err := engine.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonThreshold); err != nil {
 		t.Fatal(err)
 	}
 	if engine.ConsecutiveFailures() != 0 {
@@ -435,5 +416,76 @@ func TestSetReserveTokensZeroRestoresDefault(t *testing.T) {
 	engine.SetReserveTokens(0)
 	if got := engine.threshold(128_000); got != 128_000-maxEngineReserveTokens {
 		t.Fatalf("default threshold = %d", got)
+	}
+}
+
+func runPolicy(t *testing.T, c Compactor, msgs []agentgo.AgentMessage) ([]agentgo.AgentMessage, error) {
+	t.Helper()
+	change, err := c.Compact(t.Context(), agentgo.CompactInput{Messages: msgs}, agentgo.CompactReasonManual)
+	if err != nil {
+		return nil, err
+	}
+	return change.Apply(msgs)
+}
+
+func TestSummarySharedPrefixAndTranscriptFallback(t *testing.T) {
+	for _, mode := range []string{"shared", "reference", "overflow", "tool_reply", "missing_tags"} {
+		t.Run(mode, func(t *testing.T) {
+			original := agentgo.UserMsg("source evidence from old history")
+			task := agentgo.UserMsg("recent user task")
+			sys := agentgo.SystemMsg("same system")
+			tools := []agentgo.ToolSpec{{Name: "read", Description: "read code"}}
+			input := agentgo.CompactInput{Messages: []agentgo.AgentMessage{original, task},
+				BuildRequest: func(_ context.Context, prefix []agentgo.AgentMessage) (agentgo.LLMRequest, error) {
+					if len(prefix) != 1 {
+						t.Fatal("wrong summary prefix")
+					}
+					source := original
+					if mode == "reference" {
+						source = agentgo.UserMsg("reference only")
+					}
+					return agentgo.LLMRequest{Messages: []agentgo.Message{sys, source}, Tools: tools, Config: &agentgo.CallConfig{PromptCacheKey: "review-1"}}, nil
+				},
+			}
+			var shared, transcript int
+			model := stubModel{generate: func(_ context.Context, msgs []agentgo.Message, specs []agentgo.ToolSpec, opts ...agentgo.CallOption) (*agentgo.LLMResponse, error) {
+				response := agentgo.Message{Role: agentgo.RoleAssistant, Content: []agentgo.ContentBlock{agentgo.TextBlock("<summary>checkpoint</summary>")}}
+				if len(specs) > 0 {
+					shared++
+					if !reflect.DeepEqual(specs, tools) || !reflect.DeepEqual(msgs[:2], []agentgo.Message{sys, original}) || agentgo.ResolveCallConfig(opts).PromptCacheKey != "review-1" {
+						t.Fatal("shared prefix changed")
+					}
+					switch mode {
+					case "overflow":
+						return nil, agentgo.ErrContextOverflow
+					case "tool_reply":
+						response.Content = []agentgo.ContentBlock{agentgo.ToolCallBlock(agentgo.ToolCall{ID: "x", Name: "read"})}
+					case "missing_tags":
+						response.Content = []agentgo.ContentBlock{agentgo.TextBlock("not a checkpoint")}
+					}
+				} else {
+					transcript++
+					if !strings.Contains(msgs[1].TextContent(), original.TextContent()) {
+						t.Fatal("transcript lost raw evidence")
+					}
+				}
+				return &agentgo.LLMResponse{Message: response}, nil
+			}}
+			policy := NewSummaryCompactor(FullSummaryConfig{Model: model, KeepRecentTokens: 1})
+			change, err := policy.Compact(t.Context(), input, agentgo.CompactReasonManual)
+			if err != nil || change == nil || change.Start != 0 || change.End != 1 || !change.Summarized {
+				t.Fatalf("change=%+v err=%v", change, err)
+			}
+			wantShared, wantTranscript := 1, 1
+			if mode == "reference" {
+				wantShared = 0
+			}
+			if mode == "shared" {
+				wantTranscript = 0
+			}
+			if shared != wantShared || transcript != wantTranscript {
+				t.Fatalf("shared=%d transcript=%d", shared, transcript)
+			}
+		})
 	}
 }

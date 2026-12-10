@@ -118,8 +118,18 @@ func WithMaxRetries(n int) AgentOption {
 // Context Pipeline — manage context window and message transformation
 // ---------------------------------------------------------------------------
 
+// WithProject installs a request-local projection.
+func WithProject(project ProjectFunc) AgentOption {
+	return func(a *Agent) { a.project = project }
+}
+
+// WithCompactor installs a range policy. A zero threshold enables overflow recovery only.
+func WithCompactor(at int, policy Compactor) AgentOption {
+	return func(a *Agent) { a.compactAt, a.compactor = at, policy }
+}
+
 // WithContextManager sets the context lifecycle manager.
-// When configured, it drives prompt projection, overflow recovery, and usage
+// When configured, it drives threshold compaction, overflow recovery, and usage
 // reporting. The agent auto-wires context-token estimation and the context
 // window from the manager when it implements the optional ContextEstimator /
 // ContextWindowProvider interfaces.

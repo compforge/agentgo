@@ -24,6 +24,9 @@ func (a *Agent) buildConfig(continuing bool) LoopConfig {
 		ThinkingLevel:            a.thinkingLevel,
 		InitialState:             initialState,
 		ContextManager:           a.contextManager,
+		Project:                  a.project,
+		Compactor:                a.compactor,
+		CompactAt:                a.compactAt,
 		ToolResultMessageFactory: a.toolResultFactory,
 		CommitContext: func(result ContextCommitResult) error {
 			values, err := artifactValues(result.Artifacts)
